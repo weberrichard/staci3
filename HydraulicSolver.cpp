@@ -111,9 +111,12 @@ bool HydraulicSolver::solveSystem()
 
   if(iter > maxIterationNumber)
   {
-    iterInfo(iter, e_mp, e_p, changedIndex);
-    iterInfoDetail();
-    isConv == false;
+    if(printLevel > 2)
+    {
+      iterInfo(iter, e_mp, e_p, changedIndex);
+      iterInfoDetail();
+    }
+    isConv = false;
   }
   else
   {

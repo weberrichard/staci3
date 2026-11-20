@@ -26,7 +26,7 @@ int main(int argc, char* argv[])
 	string caseName, runType;
 	if(argc < 3)
 	{
-		cout << "Wrong number of inputs " << argc << ", correct: 2/3 (caseName, runType[pn,sn,of,of2,of_p1,of_p2], standardize(sn)/pref(of_p1,of_p2))" << endl;
+		cout << "Wrong number of inputs " << argc << ", correct: 2/3/4 (caseName runType[pn,sn,of,of2,of_p1,of_p2] standardize(sn)/pdes(of,of2)/pref(of_p1,of_p2) demand_factor(of,of2)" << endl;
 		exit(-1);
 	}
 	else
@@ -34,7 +34,7 @@ int main(int argc, char* argv[])
 		caseName = argv[1];
 		runType = argv[2];
 	}
-	
+
 	Vulnerability *wds = new Vulnerability(caseFolder + caseName + ".inp");
 	if(runType == "pn") // pipe number
 	{
@@ -62,6 +62,38 @@ int main(int argc, char* argv[])
 
 		wds->saveSystem(caseFolder + caseName + "_opt.inp");
 	}
+	else if(runType == "nd") // to get network data
+	{
+		int nn = wds->numberNodes;
+		int pn = wds->pipeIndex.size();
+		double suml = 0.0, cost=0.0;
+		double Arp=13.,Brp=29.,Crp=1200.;
+		for(int i=0; i<wds->pipeIndex.size(); i++)
+		{
+			double length = wds->edges[wds->pipeIndex[i]]->getDoubleProperty("length");
+			suml += length;
+
+			double diam = wds->edges[wds->pipeIndex[i]]->getDoubleProperty("diameter");
+			cost += (Arp + Brp*diam + Crp*diam*diam)*length;
+		}
+
+		double sumd = 0.;
+		for(int i=0; i<wds->nodes.size(); i++)
+		{
+			sumd += wds->nodes[i]->getProperty("demand");
+		}
+
+		int ns = wds->numberSegment;
+		int nv = wds->valveISOIndex.size();
+
+		cout << "nodes: " << nn << endl;
+		cout << "pipes: " << pn << endl;
+		cout << "length: " << suml << endl;
+		cout << "demand: " << sumd*1000. << endl;
+		cout << "segment: " << ns << endl;
+		cout << "iso: " << nv << endl;
+		cout << "cost: " << cost << endl;
+	}
 	else if(runType == "of") // classic optimisation
 	{
 		double cost=0., cost_orig=0.;
@@ -80,28 +112,42 @@ int main(int argc, char* argv[])
 		double cost_rel = cost/cost_orig;
 
 		wds->isPressureDemand = true;
-		wds->solveSystem();
-		double rs=0., sumd=0.;
-		for(int i=0; i<wds->nodes.size(); i++)
-		{
-			double d = wds->nodes[i]->getProperty("demand");
-			if(d!=0)
-			{
-				double c = wds->nodes[i]->getProperty("consumption");
-				rs += (d-c);
-				sumd += d;
-			}
-		}
-		rs /= sumd;
 
-		double a = 1000.;
-		double b = 1.;
-		double of = a*rs + b*cost_rel;
+		// setting desired pressure
+		for(int i=0; i<wds->numberNodes; i++)
+		{
+			wds->nodes[i]->pdDesiredPressure = stod(argv[3],0);
+			wds->nodes[i]->demand *= stod(argv[4],0);
+		}
+
+		bool is_conv = wds->solveSystem();
+
+		double of = 1.e3;
+		if(is_conv)
+		{
+			double rs=0., sumd=0.;
+			for(int i=0; i<wds->nodes.size(); i++)
+			{
+				double d = wds->nodes[i]->getProperty("demand");
+				if(d!=0)
+				{
+					double c = wds->nodes[i]->getProperty("consumption");
+					rs += (d-c);
+					sumd += d;
+				}
+			}
+			rs /= sumd;
+
+			double a = 1000.;
+			double b = 1.;
+			of = a*rs + b*cost_rel;
+		}
 
 		ofstream wFile;
 		wFile.open("of.txt");
 		wFile << of << endl;
 		wFile.close();
+
 	}
 	else if(runType == "of2") // backup optimisation
 	{
@@ -120,19 +166,24 @@ int main(int argc, char* argv[])
 		}
 		double cost_rel = cost/cost_orig;
 
-		// cout << "cost: " << cost << endl;
-		// cout << "cost_orig: " << cost_orig << endl;
+		// setting desired pressure
+		for(int i=0; i<wds->numberNodes; i++)
+		{
+			wds->nodes[i]->pdDesiredPressure = stod(argv[3],0);
+			wds->nodes[i]->demand *= stod(argv[4],0);
+		}
 
-		wds->calculateVulnerability();
-		double rs = wds->backupRelativeShortfall;
+		bool is_vulner = wds->calculateVulnerability();
+		double of2=1.e3;
 
-		// cout << "rs: " << rs << endl;
+		if(is_vulner)
+		{
+			double rs = wds->backupRelativeShortfall;
 
-		double a = 1000.;
-		double b = 1.;
-		double of2 = a*rs + b*cost_rel;
-
-		//cout << "of2: " << of2 << endl;
+			double a = 1000.;
+			double b = 1.;
+			of2 = a*rs + b*cost_rel;
+		}
 
 		ofstream wFile;
 		wFile.open("of2.txt");
@@ -169,7 +220,7 @@ int main(int argc, char* argv[])
 		}
 		double cost_rel = cost/cost_orig;
 
-		if(runType == "of_p1" || runType == "of_p2") // for the single network
+		if(runType == "of_p1" || runType == "of_p2")
 		{
 			wds->isPressureDemand = false;
 			wds->solveSystem();
@@ -180,7 +231,7 @@ int main(int argc, char* argv[])
 			double alpha = log(p0)/pref;
 			for(int i=0; i<wds->nodes.size(); i++)
 			{
-				of_p1 += exp(-alpha*(wds->nodes[i]->head - pref));
+				of_p1 += 0; // TODO I5
 			}
 			of_p1 /= wds->numberNodes;
 

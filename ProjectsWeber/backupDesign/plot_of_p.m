@@ -1,7 +1,7 @@
 clear;
 
 p = linspace(0,60,1000);
-pref = 20;
+pref = 10;
 p0 = 20;
 alpha = log(p0)/pref;
 

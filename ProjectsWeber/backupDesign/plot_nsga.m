@@ -34,4 +34,25 @@ of_p2_2 = d2(:,3);
 pf1 = importdata(network_name+"_of_p1_pareto.txt");
 pf2 = importdata(network_name+"_of_p2_pareto.txt");
 
+% searching all data for the pf
+idx1 = logical(ismember(cost_1,pf1(:,1)).*ismember(of_p1_1,pf1(:,2)));
+idx2 = logical(ismember(cost_2,pf2(:,1)).*ismember(of_p2_2,pf2(:,2)));
 
+pf1_all = d1(idx1,:);
+pf2_all = d2(idx2,:);
+
+figure;
+plot(pf1_all(:,1),pf1_all(:,2),'x');
+hold on; grid on;
+plot(pf2_all(:,1),pf2_all(:,2),'o');
+xlabel("Relative Cost [-]");
+ylabel("Objective Function 1 [-]");
+legend(["Classic","Backup"]);
+
+figure;
+plot(pf1_all(:,1),pf1_all(:,3),'x');
+hold on; grid on;
+plot(pf2_all(:,1),pf2_all(:,3),'o');
+xlabel("Relative Cost [-]");
+ylabel("Objective Function 2 [-]");
+legend(["Classic","Backup"]);
