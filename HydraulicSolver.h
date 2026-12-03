@@ -124,8 +124,13 @@ private:
 
   /// Updateing up the Jacobian matrix (also calculating the function f(x)) before the Newtonian iteration
 	void updateJacobian();
-  VectorXd getEdgeFunction(int i);
-  VectorXd getNodeFunction(int i);
+  const VectorXd& getEdgeFunction(int i);
+  const VectorXd& getNodeFunction(int i);
+  VectorXd edgeArguments,edgeDerivatives;
+  vector<VectorXd> nodeArguments,nodeDerivatives;
+  vector<int> edgeStartValue,edgeEndValue,edgeFlowValue,nodePressureValue;
+  vector<vector<int>> nodeFlowValues;
+  void cacheJacobianOffsets();
 
   /// Updating relaxation factor for the Newtonian iteration
 	void updateRelaxationFactor(double e_mp, double e_p, double & e_mp_r, double & e_p_r);

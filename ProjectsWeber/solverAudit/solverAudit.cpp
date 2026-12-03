@@ -12,12 +12,31 @@ struct TestSolver:Vulnerability {
  using Vulnerability::Vulnerability;
  void duration(double seconds){startTime=0.;endTime=seconds;hydraulicTimeStep=60.;}
  void poison(){x(0)=std::numeric_limits<double>::quiet_NaN();}
+ void checkJacobian() {
+  const VectorXd original=x;
+  buildJacobian();const SparseMatrix<double,ColMajor> analytical=jacobianMatrix;
+  require(jacobianMatrix.isCompressed(),"Compressed Jacobian storage");
+  buildJacobian();require((jacobianMatrix-analytical).norm()==0.,"Repeated topology-preserving rebuild");
+  for(int col=0;col<x.size();++col) {
+   double step=1e-6*(1.+std::abs(original(col)));
+   x=original;x(col)+=step;buildJacobian();const VectorXd plus=f;
+   x=original;x(col)-=step;buildJacobian();const VectorXd minus=f;
+   VectorXd difference=(plus-minus)/(2.*step)-VectorXd(analytical.col(col));
+   require(difference.norm()<1e-5*(1.+analytical.col(col).norm()),"Cached Jacobian agrees with finite differences");
+  }
+  x=original;buildJacobian();
+ }
 };
 void tests(const string& path) {
  std::ofstream file(path);
  file<<"[JUNCTIONS]\nA 0 0\nB 0 0\nC 0 0\nD 0 1\n[RESERVOIRS]\nR 50\n[PIPES]\nP R A 100 200 100 0 OPEN\nQ C D 100 200 100 0 OPEN\n[VALVES]\nV1 A B 200 ISO 0 0\nV2 B C 200 ISO 0 0\n[OPTIONS]\nUNITS LPS\nHEADLOSS H-W\n[TIMES]\nDURATION 0:02\nHYDRAULIC TIMESTEP 0:01\n[END]\n";file.close();
  {
   TestSolver s(path);require(s.solveSystem(),"Toy hydraulic convergence");
+  s.checkJacobian();
+  require(s.calculateSensitivity("demand"),"Sensitivity after a converged Jacobian rebuild");
+  int demandNode=s.nodeIDtoIndex("D");double expected=0.;
+  for(int edge:s.pipeIndex) expected-=1.85185*static_cast<Pipe*>(s.edges[edge])->pipeConst*std::pow(s.nodes[demandNode]->demand,.85185);
+  require(std::abs(s.pressureSensitivity(demandNode,demandNode)-expected)<1e-8*(1.+std::abs(expected)),"Line-network demand sensitivity matches its analytical derivative");
   auto state=s.captureState();
   require(s.calculateVulnerability(),"Toy vulnerability convergence");double gamma=s.globalGamma;
   require(gamma>0. && gamma<=1.,"Toy gamma bounds");

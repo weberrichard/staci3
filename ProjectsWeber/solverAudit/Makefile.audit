@@ -6,6 +6,7 @@ SOURCES = BasicFileIO Edge FlowMeter Graph HydraulicSolver IOinp IOxml Node Pipe
 OBJECTS = $(addprefix $(BUILD)/,$(addsuffix .o,$(SOURCES))) $(BUILD)/solverAudit.o
 .PHONY: all
 all: $(BUILD)/solverAudit
+lu-audit: $(BUILD)/luOrderingAudit
 $(BUILD):
 	mkdir -p $@
 $(BUILD)/%.o: $(ROOT)/%.cpp | $(BUILD)
@@ -14,4 +15,9 @@ $(BUILD)/solverAudit.o: solverAudit.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/solverAudit: $(OBJECTS)
 	$(CXX) $(CXXFLAGS) $^ -o $@
+$(BUILD)/luOrderingAudit.o: luOrderingAudit.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+$(BUILD)/luOrderingAudit: $(filter-out $(BUILD)/solverAudit.o,$(OBJECTS)) $(BUILD)/luOrderingAudit.o
+	$(CXX) $(CXXFLAGS) $^ -o $@
 -include $(OBJECTS:.o=.d)
+-include $(BUILD)/luOrderingAudit.d

@@ -10,6 +10,10 @@ bool Sensitivity::calculateSensitivity(string parameter)
   double rowSum = 0., rowSumLargest = 0.;
   if(convergence)
   {
+    // A converged solve can return without a Newton update; its previous LU
+    // may be stale (or absent after a topology-preserving Jacobian rebuild).
+    { SolverTimer timer(timings.factorization); solver.factorize(jacobianMatrix); }
+    if(solver.info()!=Eigen::Success) return false;
     if(parameter == "diameter" || parameter == "roughness")
     {
       int parNumber;

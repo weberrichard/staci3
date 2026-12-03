@@ -62,8 +62,8 @@ bool HydraulicSolver::solveSystem()
   relaxationFactor=1.;
   bool converged=false;
   double em=1e10,ep=1e10,emOld=1e10,epOld=1e10;
+  updateJacobian();
   for(int iter=0;iter<=maxIterationNumber;++iter) {
-    updateJacobian();
     computeError(f,em,ep,emOld,epOld,converged);
     if(printLevel>2) iterInfo(iter,em,ep,vector<int>());
     if(printLevel>3) iterInfoDetail();
@@ -75,7 +75,10 @@ bool HydraulicSolver::solveSystem()
     }
     if(iter==maxIterationNumber || !linearSolver()) {converged=false;break;}
     ++timings.iterations;
-    edgeStatusUpdate();
+    const vector<int> changed=edgeStatusUpdate();
+    // Pressure/leakage line search already evaluated the accepted iterate.
+    // Reassemble only if a status changed, or the direct DDA step skipped it.
+    if((!isPressureDemand && !isLeakage) || !changed.empty()) updateJacobian();
     if(iter>1) updateRelaxationFactor(em,ep,emOld,epOld);
   }
   if(!converged) { ++timings.failures; restoreState(initial); }
@@ -120,6 +123,14 @@ bool HydraulicSolver::linearSolver()
 //--------------------------------------------------------------
 void HydraulicSolver::buildJacobian()
 {
+  edgeArguments.resize(3);edgeDerivatives.resize(3);
+  int degreeMax=0;
+  for(auto node:nodes) degreeMax=std::max(degreeMax,int(node->edgeIn.size()+node->edgeOut.size()));
+  nodeArguments.resize(degreeMax+1);nodeDerivatives.resize(degreeMax+1);
+  for(auto node:nodes) {
+    int degree=node->edgeIn.size()+node->edgeOut.size();
+    nodeArguments[degree].resize(degree+1);nodeDerivatives[degree].resize(degree+1);
+  }
   // calculating the max rank of the jacobian matrix
   maxRank = 4;
   for(int i=0; i<numberNodes; i++)
@@ -132,11 +143,12 @@ void HydraulicSolver::buildJacobian()
 
   int n = x.rows();
   jacobianMatrix.resize(n,n);
+  jacobianMatrix.setZero();
   jacobianMatrix.reserve(VectorXi::Constant(n,maxRank));
 
   for(int i=0; i<numberEdges; i++)
   {
-    VectorXd funcDer = getEdgeFunction(i);
+    const VectorXd& funcDer = getEdgeFunction(i);
 
     int startIndex, endIndex;
     startIndex = edges[i]->startNodeIndex;
@@ -153,7 +165,7 @@ void HydraulicSolver::buildJacobian()
   for(int i=0; i<numberNodes; i++)
   {
     int nIn = nodes[i]->edgeIn.size(), nOut = nodes[i]->edgeOut.size();
-    VectorXd funcDer = getNodeFunction(i);
+    const VectorXd& funcDer = getNodeFunction(i);
 
     jacobianMatrix.insert(numberEdges + i, numberEdges + i) = funcDer(0);
     for(int j=0; j<nIn; j++)
@@ -165,6 +177,8 @@ void HydraulicSolver::buildJacobian()
       jacobianMatrix.insert(numberEdges + i, nodes[i]->edgeOut[j]) = funcDer(1+nIn+j);
     }
   }
+  jacobianMatrix.makeCompressed();
+  cacheJacobianOffsets();
   { SolverTimer timer(timings.symbolic); solver.analyzePattern(jacobianMatrix); }
 }
 
@@ -172,46 +186,27 @@ void HydraulicSolver::buildJacobian()
 void HydraulicSolver::updateJacobian()
 {
   SolverTimer timer(timings.assembly);
-  for(int i=0; i<numberEdges; i++)
-  {
-    VectorXd funcDer = getEdgeFunction(i);
-
-    int startIndex, endIndex;
-    startIndex = edges[i]->startNodeIndex;
-
-    jacobianMatrix.coeffRef(i,numberEdges + startIndex) = funcDer(0);
-    if(edges[i]->numberNode == 2)
-    {
-      endIndex = edges[i]->endNodeIndex;
-      jacobianMatrix.coeffRef(i,numberEdges + endIndex) = funcDer(1);
-    }
-    jacobianMatrix.coeffRef(i,i) = funcDer(2);
+  double* values=jacobianMatrix.valuePtr();
+  for(int i=0;i<numberEdges;++i) {
+    const VectorXd& derivative=getEdgeFunction(i);
+    values[edgeStartValue[i]]=derivative(0);
+    if(edgeEndValue[i]>=0) values[edgeEndValue[i]]=derivative(1);
+    values[edgeFlowValue[i]]=derivative(2);
   }
-
-  for(int i=0; i<numberNodes; i++)
-  { 
-    int nIn = nodes[i]->edgeIn.size(), nOut = nodes[i]->edgeOut.size();
-    VectorXd funcDer = getNodeFunction(i);
-
-    jacobianMatrix.coeffRef(numberEdges + i, numberEdges + i) = funcDer(0);
-    for(int j=0; j<nIn; j++)
-    {
-      jacobianMatrix.coeffRef(numberEdges + i, nodes[i]->edgeIn[j]) = funcDer(1+j);
-    }
-    for(int j=0; j<nOut; j++)
-    {
-      jacobianMatrix.coeffRef(numberEdges + i, nodes[i]->edgeOut[j]) = funcDer(1+nIn+j);
-    }
+  for(int i=0;i<numberNodes;++i) {
+    const VectorXd& derivative=getNodeFunction(i);
+    values[nodePressureValue[i]]=derivative(0);
+    for(size_t j=0;j<nodeFlowValues[i].size();++j) values[nodeFlowValues[i][j]]=derivative(1+j);
   }
 }
 
 //--------------------------------------------------------------
-VectorXd HydraulicSolver::getEdgeFunction(int i)
+const VectorXd& HydraulicSolver::getEdgeFunction(int i)
 {
   int startIndex, endIndex;
   startIndex = edges[i]->startNodeIndex;
 
-  VectorXd ppq = VectorXd::Constant(3, 0.0); // contains [Pstart,Pend,Vf]
+  VectorXd& ppq=edgeArguments;ppq.setZero(); // contains [Pstart,Pend,Vf]
   ppq(0) = x(numberEdges + startIndex);
   if(edges[i]->numberNode == 2)
   {
@@ -220,17 +215,17 @@ VectorXd HydraulicSolver::getEdgeFunction(int i)
   }
   ppq(2) = x(i);
 
-  VectorXd funcDer = VectorXd::Constant(3, 0.0);
+  VectorXd& funcDer=edgeDerivatives;funcDer.setZero();
   f(i) = edges[i]->function(ppq, funcDer);
 
   return funcDer;
 }
 
 //--------------------------------------------------------------
-VectorXd HydraulicSolver::getNodeFunction(int i)
+const VectorXd& HydraulicSolver::getNodeFunction(int i)
 {
   int nIn = nodes[i]->edgeIn.size(), nOut = nodes[i]->edgeOut.size();
-  VectorXd pq = VectorXd::Constant(1 + nIn + nOut, 0.0);
+  VectorXd& pq=nodeArguments[nIn+nOut];
 
   pq(0) = x(numberEdges + i); // pq = [p, Qin1, Qin2, ..., Qout1, Qout2, ...]
   for(int j=0; j<nIn; j++)
@@ -243,7 +238,7 @@ VectorXd HydraulicSolver::getNodeFunction(int i)
   }
 
   // calling the functions and function derivatives
-  VectorXd funcDer = VectorXd::Constant(1 + nIn + nOut, 0.0);
+  VectorXd& funcDer=nodeDerivatives[nIn+nOut];funcDer.setZero();
   f(numberEdges + i) = nodes[i]->function(pq,isPressureDemand,isLeakage,funcDer);
 
   return funcDer;
@@ -1026,7 +1021,8 @@ void HydraulicSolver::deletePRVValves(vector<string> valveName)
 void HydraulicSolver::deletePRVValves(vector<int> valveIndex)
 {
   deleteISOValves(valveIndex);
-}HydraulicSolver::HydraulicState HydraulicSolver::captureState() const {
+}
+HydraulicSolver::HydraulicState HydraulicSolver::captureState() const {
   SolverTimer timer(timings.stateCopy);
   HydraulicState s; s.checkValves=pipeCVIndex;s.checkDirections=pipeCVDirection;s.unknowns=x; s.pressureDemand=isPressureDemand; s.leakage=isLeakage;
   for(auto n:nodes) s.nodes.push_back(n->captureHydraulicState());
@@ -1034,7 +1030,8 @@ void HydraulicSolver::deletePRVValves(vector<int> valveIndex)
   for(int i:presIndex) s.sourceHeads.push_back(edges[i]->getDoubleProperty("head"));
   for(int i:poolIndex) s.poolLevels.push_back(edges[i]->getDoubleProperty("waterLevel"));
   return s;
-}void HydraulicSolver::restoreState(const HydraulicState& s) {
+}
+void HydraulicSolver::restoreState(const HydraulicState& s) {
   if(s.nodes.size()!=nodes.size() || s.status.size()!=edges.size()) throw std::invalid_argument("State topology mismatch");
   SolverTimer timer(timings.stateCopy);
   pipeCVIndex=s.checkValves;pipeCVDirection=s.checkDirections;
@@ -1043,4 +1040,27 @@ void HydraulicSolver::deletePRVValves(vector<int> valveIndex)
   for(size_t i=0;i<edges.size();++i) {edges[i]->status=s.status[i];edges[i]->volumeFlowRate=s.flows[i];edges[i]->setting=s.settings[i];}
   for(size_t i=0;i<presIndex.size();++i) edges[presIndex[i]]->setDoubleProperty("head",s.sourceHeads[i]);
   for(size_t i=0;i<poolIndex.size();++i) edges[poolIndex[i]]->setDoubleProperty("waterLevel",s.poolLevels[i]);
+}
+
+void HydraulicSolver::cacheJacobianOffsets() {
+  auto offset=[&](int row,int column) {
+    int begin=jacobianMatrix.outerIndexPtr()[column],end=jacobianMatrix.outerIndexPtr()[column+1];
+    const int* rows=jacobianMatrix.innerIndexPtr();
+    const int* found=std::lower_bound(rows+begin,rows+end,row);
+    if(found==rows+end || *found!=row) throw std::logic_error("Jacobian structural entry missing");
+    return int(found-rows);
+  };
+  edgeStartValue.resize(numberEdges);edgeEndValue.assign(numberEdges,-1);edgeFlowValue.resize(numberEdges);
+  nodePressureValue.resize(numberNodes);nodeFlowValues.resize(numberNodes);
+  for(int i=0;i<numberEdges;++i) {
+    edgeStartValue[i]=offset(i,numberEdges+edges[i]->startNodeIndex);
+    if(edges[i]->numberNode==2) edgeEndValue[i]=offset(i,numberEdges+edges[i]->endNodeIndex);
+    edgeFlowValue[i]=offset(i,i);
+  }
+  for(int i=0;i<numberNodes;++i) {
+    nodePressureValue[i]=offset(numberEdges+i,numberEdges+i);
+    auto& flow=nodeFlowValues[i];flow.clear();
+    for(int edge:nodes[i]->edgeIn) flow.push_back(offset(numberEdges+i,edge));
+    for(int edge:nodes[i]->edgeOut) flow.push_back(offset(numberEdges+i,edge));
+  }
 }
