@@ -36,8 +36,8 @@ public:
   vector<double> vectorTime;
 
   // calculating the hydraulics in time
-  void seriesSolve(ssc seriesSensitivityControl);
-  void seriesSolve();
+  bool seriesSolve(ssc seriesSensitivityControl);
+  bool seriesSolve();
   // deciding between solveSystem and calculateSensitivity basd on series sensitivity control parameters
   bool isSensitivityCalculation(ssc seriesSensitivityControl);
   // saving the important part of the sensitivity matrix in seriesSensitivity
@@ -54,7 +54,7 @@ public:
   // saving heads, consumtions for nodes and flow rate for edges in file
   void saveTimeResult(vector<string> edgeID, vector<string> nodeID, string qUnit, string hUnit);
 
-  void addToPipeCVIndex(int idx);
+  void addToPipeCVIndex(int idx,int direction=1);
   void deleteFromPipeCVIndex(int idx);
 
   // CONTROLS

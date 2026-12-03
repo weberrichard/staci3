@@ -4,6 +4,7 @@ using namespace Eigen;
 
 Staci::Staci(string fileName)
 {
+  SolverTimer timer(timings.loading);
   definitionFile = fileName;
 
   // getting rid of global path
@@ -40,66 +41,29 @@ Staci::Staci(string fileName)
 }
 
 //--------------------------------------------------------------
-Staci::~Staci(){}
+Staci::~Staci(){ for(auto p:edges) delete p; for(auto p:nodes) delete p; }
 
 //--------------------------------------------------------------
 void Staci::buildSystem()
 {
-  bool startGotIt = false, endGotIt = false;
-  int j = 0;
-  int startNode = -1, endNode = -1;
-
-  // Clearing the in/out going edges from nodes
-  for(int i=0; i<numberNodes; i++)
-  {
-	 nodes[i]->edgeIn.clear();
-	 nodes[i]->edgeOut.clear();
+  SolverTimer timer(timings.indexing);
+  std::unordered_map<string,int> index;
+  for(int i=0;i<numberNodes;++i) {
+    if(!index.emplace(nodes[i]->name,i).second) throw std::invalid_argument("Duplicate node ID");
+    nodes[i]->edgeIn.clear(); nodes[i]->edgeOut.clear();
   }
-
-  for(int i=0; i<numberEdges; i++)
-  {
-	 startGotIt = false;
-	 j = 0;
-	 while((j < numberNodes) && (!startGotIt)){
-		if((edges[i]->startNodeName).compare(nodes[j]->name) == 0){
-		  startGotIt = true;
-		  startNode = j;
-		  nodes[j]->edgeOut.push_back(i);
-		}
-		j++;
-	 }
-	 if(!startGotIt){
-		cout << "\n!!! ERROR !!! Edge name: " << edges[i]->name.c_str() << ", startnode not found !!!";
-		cout << endl << "startNode: " << edges[i]->startNodeName.c_str() << endl << "Exiting..." << endl;
-		exit(-1);
-	 } 
-
-	 if(edges[i]->numberNode == 2){
-		endGotIt = false;
-		j = 0;
-		while ((j < numberNodes) && (!endGotIt)) {
-		  if ((edges[i]->endNodeName).compare(nodes[j]->name) == 0) {
-			 endGotIt = true;
-			 endNode = j;
-			 nodes[j]->edgeIn.push_back(i);
-		  }
-		  j++;
-		}
-		if(!endGotIt) {
-		  cout << "\n!!! ERROR !!! Edge name: " << edges[i]->name.c_str() << ", startnode not found !!!";
-		  cout << endl << "startNode: " << startNode << endl << "Exiting..." << endl;
-		  exit(-1);
-		}
-	 }
-
-	 if(edges[i]->numberNode == 2){
-		edges[i]->startNodeIndex = startNode;
-		edges[i]->endNodeIndex = endNode;
-	 }
-	 else{
-		edges[i]->startNodeIndex = startNode;
-		edges[i]->endNodeIndex = -1;
-	 }
+  for(int i=0;i<numberEdges;++i) {
+    auto from=index.find(edges[i]->startNodeName);
+    if(from==index.end()) throw std::invalid_argument("Unknown start node");
+    edges[i]->startNodeIndex=from->second;
+    edges[i]->endNodeIndex=-1;
+    nodes[from->second]->edgeOut.push_back(i);
+    if(edges[i]->numberNode==2) {
+      auto to=index.find(edges[i]->endNodeName);
+      if(to==index.end()) throw std::invalid_argument("Unknown end node");
+      edges[i]->endNodeIndex=to->second;
+      nodes[to->second]->edgeIn.push_back(i);
+    }
   }
 }
 

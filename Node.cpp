@@ -44,7 +44,7 @@ double Node::function(const VectorXd &pq, bool isPressureDemand, VectorXd &fDer)
          else if(pq(0)<pdDesiredPressure && pq(0)>pdMinPressure)
          {
             consumption = getConsumption(pq(0));
-            consumptionPercent = consumption / demand;
+            consumptionPercent = demand!=0. ? 100.*consumption/demand : 0.;
             out -= consumption;
             fDer(0) = -consumption/(pdExponent*(pq(0)-pdMinPressure));
          }
@@ -92,6 +92,7 @@ double Node::function(const VectorXd &pq, bool isPressureDemand, bool isLeakage,
 {
    double out = 0.0;
    fDer(0) = 0.;
+   leakageAmount = 0.;
    if(status) // if the node is active
    {
       if(isLeakage) // if the demands are depending the nodal pressure
@@ -114,7 +115,7 @@ double Node::function(const VectorXd &pq, bool isPressureDemand, bool isLeakage,
          else if(pq(0)<pdDesiredPressure && pq(0)>pdMinPressure)
          {
             consumption = getConsumption(pq(0));
-            consumptionPercent = consumption / demand;
+            consumptionPercent = demand!=0. ? 100.*consumption/demand : 0.;
             out -= consumption;
             fDer(0) -= consumption/(pdExponent*(pq(0)-pdMinPressure));
          }

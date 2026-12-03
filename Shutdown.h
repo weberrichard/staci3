@@ -55,6 +55,12 @@ public:
 	vector<int> segmentEdgeVector; // edge vector of the segment graph
 
 protected:
+  vector<int> shutdownEdgeStatus,shutdownNodeStatus;
+  struct ScenarioGuard {
+    Shutdown& owner; HydraulicState state; vector<int> edgeStatus,nodeStatus;
+    explicit ScenarioGuard(Shutdown& o):owner(o),state(o.captureState()),edgeStatus(o.shutdownEdgeStatus),nodeStatus(o.shutdownNodeStatus){}
+    ~ScenarioGuard(){owner.restoreState(state);owner.shutdownEdgeStatus=edgeStatus;owner.shutdownNodeStatus=nodeStatus;}
+  };
 	vector<int> edgeVector; // edge vector of the original network
 	vector<vector<int> > segmentVector; // contains the original node indicies of pipes
 

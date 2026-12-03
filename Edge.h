@@ -82,7 +82,7 @@ public:
   int typeCode;
 
   // Used only mainly in active Valves(PRV,FCV...)
-  double setting;
+  double setting = 0.;
 
   // Used in Pipe
   bool isCheckValve; // if the pipe contains check valve it is true, else false

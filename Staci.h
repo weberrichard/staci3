@@ -20,6 +20,11 @@
 #define M_PI 3.14159265359
 #endif
 
+#include "SolverDiagnostics.h"
+#include <stdexcept>
+#include <numeric>
+#include <queue>
+#include <unordered_map>
 #include "BasicFileIO.h"
 #include "Edge.h"
 #include "FlowMeter.h"
@@ -58,6 +63,9 @@ class Staci
 public:
   Staci(string spr_filename);
   virtual ~Staci();
+  Staci(const Staci&) = delete;
+  Staci& operator=(const Staci&) = delete;
+  mutable SolverTimings timings;
 
   // Basic Node and Edge list
   vector<Node *> nodes;

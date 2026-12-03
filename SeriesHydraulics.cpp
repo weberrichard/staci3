@@ -8,68 +8,36 @@ SeriesHydraulics::SeriesHydraulics(string fileName) : Sensitivity(fileName)
 }
 
 //-------------------------------------------------------------------
-SeriesHydraulics::~SeriesHydraulics(){}
+SeriesHydraulics::~SeriesHydraulics(){for(auto rule:rules) delete rule;}
 
 //-------------------------------------------------------------------
-void SeriesHydraulics::seriesSolve(ssc seriesSensitivityControl)
-{	
-	// clearing vectors
-	seriesInitialization(); // setting back tanks and clearing outputs
-
-	bool convOk = true;
-	time = startTime;
-	clockTime = startTime;
-
-	while(time<=endTime && convOk)
-	{
-		// printing basic info to consol
-		//if(printLevel > 1)
-			seriesInfo();
-
-		updateDemand();
-		updatePressurePointPattern();
-		updateControl();
-		updateRule();
-
-		if(isSensitivityCalculation(seriesSensitivityControl))
-		{			
-			convOk = calculateSensitivity(seriesSensitivityControl.parameter);
-			//saveSensitivityMatrix(seriesSensitivityControl);
-			if(printLevel > 1)
-				cout << endl << " Sensitivity calculation was done. " << endl;
-		}
-		else
-		{
-			convOk = solveSystem();
-		}
-
-		// saving head, consumptions for nodes and flows for edges
-		saveOutput();
-
-		hydraulicTimeStep = newHydraulicTimeStep();
-		time += hydraulicTimeStep;
-		updatePool();
-
-		// updating the settings, pools etc.
-		//if(time<=endTime)
-		//{
-		//	updatePool();
-		//}
-
-		clockTime = time;
-		while(clockTime>=86400.)
-			clockTime -= 86400.;
-	}
-
-	if(!convOk)
-		cout << endl << "!ERROR! Convergence was not achieved in solveSystem!" << endl;
+bool SeriesHydraulics::seriesSolve(ssc seriesSensitivityControl)
+{
+  vector<bool> forcedEdges(numberEdges),forcedNodes(numberNodes);
+  for(int i=0;i<numberEdges;++i) forcedEdges[i]=edges[i]->status<0;
+  for(int i=0;i<numberNodes;++i) forcedNodes[i]=nodes[i]->status==0;
+  seriesInitialization();
+  time=startTime;clockTime=startTime;
+  while(time<=endTime) {
+    if(printLevel>1) seriesInfo();
+    updateDemand();updatePressurePointPattern();updateControl();updateRule();
+    for(int i=0;i<numberEdges;++i) if(forcedEdges[i]) edges[i]->status=-1;
+    for(int i=0;i<numberNodes;++i) if(forcedNodes[i]) nodes[i]->status=0;
+    bool ok=isSensitivityCalculation(seriesSensitivityControl) ? calculateSensitivity(seriesSensitivityControl.parameter) : solveSystem();
+    if(!ok) return false;
+    saveOutput();
+    if(time>=endTime) break;
+    hydraulicTimeStep=std::min(newHydraulicTimeStep(),endTime-time);
+    if(!std::isfinite(hydraulicTimeStep) || hydraulicTimeStep<=0.) return false;
+    time+=hydraulicTimeStep;updatePool();clockTime=std::fmod(time,86400.);
+  }
+  return true;
 }
 
 //-------------------------------------------------------------------
-void SeriesHydraulics::seriesSolve()
+bool SeriesHydraulics::seriesSolve()
 {
-	ssc seriesSensitivityControl;
-	seriesSolve(seriesSensitivityControl);	
+  ssc control;return seriesSolve(control);
 }
 
 //-------------------------------------------------------------------
@@ -326,7 +294,7 @@ double SeriesHydraulics::newHydraulicTimeStep()
 	{	
 		dt2 = hydraulicTimeStepOriginal;
 		int idx = poolIndex[i];
-		if(edges[i]->status == 1)
+		if(edges[idx]->status == 1)
 		{
 			double vf = edges[idx]->volumeFlowRate;
 			double wl = edges[idx]->getDoubleProperty("waterLevel");
@@ -467,7 +435,7 @@ void SeriesHydraulics::updatePool()
 					else
 					{
 						if(!edges[idx]->status_fix)
-							addToPipeCVIndex(-idx); // closing outflowing pipes/valves
+							addToPipeCVIndex(idx,-1); // closing outflowing pipes/valves
 					}
 				}
 			}
@@ -536,7 +504,7 @@ void SeriesHydraulics::updatePool()
 						if(edges[idx]->volumeFlowRate < 0.)
 						{
 							if(!edges[idx]->status_fix)
-								addToPipeCVIndex(-idx); // closing ingoing flow
+								addToPipeCVIndex(idx,-1); // closing ingoing flow
 						}
 						else
 						{
@@ -586,33 +554,24 @@ void SeriesHydraulics::updatePool()
 }
 
 //-------------------------------------------------------------------
-void SeriesHydraulics::addToPipeCVIndex(int idx)
+void SeriesHydraulics::addToPipeCVIndex(int idx,int direction)
 {
-	bool gotIt=false;
-	int i=0;
-	while(i<pipeCVIndex.size() && !gotIt)
-	{
-		if(pipeCVIndex[i] == idx)
-			gotIt = true;
-		i++;
-	}
-	if(!gotIt)
-		pipeCVIndex.push_back(idx);
+  if(idx<0) {idx=-idx;direction=-1;}
+  if(idx>=numberEdges || edges[idx]->numberNode!=2) throw std::out_of_range("Invalid check-valve edge");
+  if(pipeCVDirection.size()!=edges.size()) pipeCVDirection.assign(numberEdges,1);
+  // An installed check valve retains its physical direction.
+  if(edges[idx]->typeCode!=0) pipeCVDirection[idx]=direction;
+  if(std::find(pipeCVIndex.begin(),pipeCVIndex.end(),idx)==pipeCVIndex.end()) pipeCVIndex.push_back(idx);
 }
 
 //-------------------------------------------------------------------
 void SeriesHydraulics::deleteFromPipeCVIndex(int idx)
 {
-	int gotIt=-1;
-	int i=0;
-	while(i<pipeCVIndex.size() && gotIt==-1)
-	{
-		if(pipeCVIndex[i] == abs(idx))
-			gotIt = i;
-		i++;
-	}
-	if(gotIt != -1)
-		pipeCVIndex.erase(pipeCVIndex.begin()+gotIt);
+  idx=std::abs(idx);
+  if(idx>=numberEdges) throw std::out_of_range("Invalid check-valve edge");
+  if(edges[idx]->typeCode==0) return;
+  pipeCVIndex.erase(std::remove(pipeCVIndex.begin(),pipeCVIndex.end(),idx),pipeCVIndex.end());
+  if(pipeCVDirection.size()==edges.size()) pipeCVDirection[idx]=1;
 }
 
 //-------------------------------------------------------------------

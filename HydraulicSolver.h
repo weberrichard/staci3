@@ -80,9 +80,24 @@ public:
 	/// Jacobian matrix in a sparse Eigen type container
 	/// Used in f(x) = 0, and also in Sensitivity class
   SparseMatrix<double, ColMajor> jacobianMatrix;
+  struct HydraulicState {
+    vector<Node::HydraulicState> nodes;
+    vector<int> status,checkValves,checkDirections;
+    vector<double> flows,settings,sourceHeads,poolLevels;
+    VectorXd unknowns;
+    bool pressureDemand,leakage;
+  };
+  struct StateGuard {
+    HydraulicSolver& owner; HydraulicState state;
+    explicit StateGuard(HydraulicSolver& o):owner(o),state(o.captureState()){}
+    ~StateGuard(){owner.restoreState(state);}
+  };
+  HydraulicState captureState() const;
+  void restoreState(const HydraulicState& state);
   int maxRank; // max rank of jacobian
   
 protected:
+  vector<int> pipeCVDirection;
   // Eigen Sparse LU decomposition solver
   SparseLU<SparseMatrix<double, ColMajor> > solver;
 
@@ -105,7 +120,7 @@ private:
   int maxIterationNumber;
 
 	/// Linear solver Jac*x = -f
-  void linearSolver();
+  bool linearSolver();
 
   /// Updateing up the Jacobian matrix (also calculating the function f(x)) before the Newtonian iteration
 	void updateJacobian();

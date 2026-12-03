@@ -521,8 +521,8 @@ void Staci::loadSystem()
   // Setting x-y coordinates for dummy nodes of pools and press
   for(int i=0; i<node_name.size(); i++){
   	if(xcoord[i]==-1.){
-  		xcoord[i] = xcoord[i-1];
-  		ycoord[i] = ycoord[i-1];
+		xcoord[i] = i>0 ? xcoord[i-1] : 0.;
+		ycoord[i] = i>0 ? ycoord[i-1] : 0.;
   	}
   }
 

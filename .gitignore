@@ -65,3 +65,10 @@ Archive/*
 
 # unsynced projects Weber
 */Network Data/*
+
+# Confidential simulation inputs and local run artifacts
+/real_networks/
+/iso_valves_data/
+/solver-audit-results/
+/solver-audit-runs/
+network_[0-9]*.inp

@@ -1,0 +1,17 @@
+ROOT ?= ../..
+BUILD ?= /tmp/staci3-audit-build
+CXX = clang++
+CXXFLAGS = -O3 -DNDEBUG -std=c++17 -I$(ROOT) -I/usr/include/eigen3 $(EXTRA)
+SOURCES = BasicFileIO Edge FlowMeter Graph HydraulicSolver IOinp IOxml Node Pipe Pool PressurePoint Pump Sensitivity SeriesHydraulics Shutdown Staci Statistic Valve ValveFCV ValveISO ValvePRV ValvePSV ValveTCV Vulnerability xmlParser
+OBJECTS = $(addprefix $(BUILD)/,$(addsuffix .o,$(SOURCES))) $(BUILD)/solverAudit.o
+.PHONY: all
+all: $(BUILD)/solverAudit
+$(BUILD):
+	mkdir -p $@
+$(BUILD)/%.o: $(ROOT)/%.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+$(BUILD)/solverAudit.o: solverAudit.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+$(BUILD)/solverAudit: $(OBJECTS)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+-include $(OBJECTS:.o=.d)

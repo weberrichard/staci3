@@ -73,9 +73,19 @@ double Pipe::function(const VectorXd &ppq, VectorXd &fDer)// ppq = [Pstart, Pend
       }
       else if(frictionModel == 1) // D-W: DARCY - WEISBACH
       {
-         double lambda = getDarcy(ppq(2));
-         out = ppq(1) - ppq(0) + (endHeight-startHeight) + lambda * pipeConst * ppq(2) * abs(ppq(2));
-         fDer(2) = 2 * lambda * pipeConst * abs(ppq(2)); // d(lambda) / d(q) is neglected
+         double q=ppq(2), aq=std::abs(q), area=diameter*diameter*M_PI/4.;
+         double re=aq*diameter/(area*relativeViscosity*1e-6);
+         double loss;
+         if(re<=2000.) {
+           fDer(2)=pipeConst*64.*area*relativeViscosity*1e-6/diameter;
+           loss=fDer(2)*q;
+         } else {
+           double lambda=getDarcy(q), eps=aq*1e-5;
+           double dlambda=(getDarcy(aq+eps)-getDarcy(aq-eps))/(2.*eps);
+           loss=lambda*pipeConst*q*aq;
+           fDer(2)=pipeConst*(2.*lambda*aq+dlambda*aq*aq);
+         }
+         out=ppq(1)-ppq(0)+(endHeight-startHeight)+loss;
       }
       else if(frictionModel == 2) // C-F: CONSTANT FRICTION COEFFICIENT
       {
@@ -83,7 +93,7 @@ double Pipe::function(const VectorXd &ppq, VectorXd &fDer)// ppq = [Pstart, Pend
          fDer(2) = 2 * pipeConst * abs(ppq(2));
       }
 
-      if(fDer(2) < 2*pipeConst*2.832e-5)
+      if(frictionModel != 1 && fDer(2) < 2*pipeConst*2.832e-5)
          fDer(2) = 2*pipeConst*2.832e-5;
    }
    else // CLOSED, status is 0 or -1
@@ -117,13 +127,13 @@ void Pipe::setPipeConst()
 double Pipe::getDarcy(double q)
 {  
    double nu = relativeViscosity * 1e-6;
-   double v = q / (diameter*diameter*M_PI/4.);
+   double v = std::abs(q) / (diameter*diameter*M_PI/4.);
    double Re = v * diameter / nu;
 
    double out;
    if(Re < 2000.) // laminar: Hagen - Poiseuille
    {
-      out = 64./Re;
+      out = Re>0. ? 64./Re : 0.;
    }
    else if(Re > 4000.) // turbulent: Colebrook - White approximation
    {  

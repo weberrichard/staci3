@@ -24,7 +24,7 @@ public:
   Rule(string id){
     ID = id;
   }
-  ~Rule();
+  ~Rule() = default;
 
   string ID; // ID of the rule
 

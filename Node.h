@@ -33,6 +33,11 @@ using namespace Eigen;
 class Node
 {
 public:
+  struct HydraulicState { double head,demand,consumption,consumptionPercent,leakage; int status; };
+  HydraulicState captureHydraulicState() const { return {head,demand,consumption,consumptionPercent,leakageAmount,status}; }
+  void restoreHydraulicState(const HydraulicState& s) {
+    head=s.head;demand=s.demand;consumption=s.consumption;consumptionPercent=s.consumptionPercent;leakageAmount=s.leakage;status=s.status;
+  }
   /// Containing the INgoing and OUTgoing edges, important to create the equation system
   vector<int> edgeIn;
   vector<int> edgeOut;

@@ -9,346 +9,99 @@ Shutdown::~Shutdown(){}
 
 //--------------------------------------------------------------
 void Shutdown::buildSegmentGraph()
-{ 
-  // clearing node and edge segment variable
-  for(int i=0; i<numberNodes; i++)
-  {
-    nodes[i]->segment = -1;
-  }
-  for(int i=0; i<numberEdges; i++)
-  {
-    edges[i]->segment = -1;
-  }
-
+{
+  SolverTimer timer(timings.segments);
+  shutdownEdgeStatus.clear();shutdownNodeStatus.clear();
   updateEdgeVector();
-
-  // creating the edge vector of the segments
-  segmentVector = segmenter(edgeVector);
-  numberSegment = segmentVector.size();
-
-  // Setting the segment variables of nodes and edges
-  for(int i=0; i<segmentVector.size(); i++)
-  {
-    for(int j=0; j<segmentVector[i].size(); j+=2)
-    {
-      nodes[abs(segmentVector[i][j])]->segment = i;
-      nodes[abs(segmentVector[i][j+1])]->segment = i;
-      for(int k=0; k<edges.size(); k++)
-      {
-        int typeCode = edges[k]->typeCode;
-        if(typeCode != -1 && typeCode != -2 && typeCode != 9) // -1: pp, -2: pool, 9: iso
-        {
-          if(abs(segmentVector[i][j]) == edges[k]->startNodeIndex && abs(segmentVector[i][j+1]) == edges[k]->endNodeIndex)
-            edges[k]->segment = i;
-        }
-        if(typeCode == -1 || typeCode == -2) // -1: pp, -2: pool
-        {
-          if(abs(segmentVector[i][j]) == edges[k]->startNodeIndex || abs(segmentVector[i][j+1]) == edges[k]->startNodeIndex)
-            edges[k]->segment = i;
-        }
-      }
+  vector<int> parent(numberNodes);std::iota(parent.begin(),parent.end(),0);
+  auto root=[&](int n){while(parent[n]!=n){parent[n]=parent[parent[n]];n=parent[n];}return n;};
+  for(size_t i=0;i<edgeVector.size();i+=2) {int a=root(edgeVector[i]),b=root(edgeVector[i+1]);if(a!=b)parent[b]=a;}
+  vector<int> component(numberNodes,-1);numberSegment=0;
+  for(int n:edgeVector) if(component[root(n)]<0) component[root(n)]=numberSegment++;
+  for(int i=0;i<numberNodes;++i) if(component[root(i)]<0) component[root(i)]=numberSegment++;
+  segmentVector.assign(numberSegment,{});
+  for(int i=0;i<numberNodes;++i) nodes[i]->segment=component[root(i)];
+  for(size_t i=0;i<edgeVector.size();i+=2) {
+    auto& v=segmentVector[nodes[edgeVector[i]]->segment];v.push_back(edgeVector[i]);v.push_back(edgeVector[i+1]);
+  }
+  segmentEdgeVector.clear();segmentRank.assign(numberSegment,0);
+  absolutePipeLength.assign(numberSegment,0.);relativePipeLength.assign(numberSegment,0.);
+  double sum=0.;
+  for(auto e:edges) {
+    e->segment=nodes[e->startNodeIndex]->segment;
+    if(e->typeCode==9) {
+      int a=nodes[e->startNodeIndex]->segment,b=nodes[e->endNodeIndex]->segment;
+      e->setIntProperty("startSegment",a);e->setIntProperty("endSegment",b);
+      segmentEdgeVector.push_back(a);segmentEdgeVector.push_back(b);++segmentRank[a];++segmentRank[b];
+    }
+    if(e->typeCode==0 || e->typeCode==1) {
+      double length=e->getDoubleProperty("length");absolutePipeLength[e->segment]+=length;sum+=length;
     }
   }
-
-  // Handling the nodes connecting only ISO valves
-  int counter = numberSegment;
-  for(int i=0; i<numberNodes; i++)
-  {
-    if(nodes[i]->segment == -1)
-    { 
-      nodes[i]->segment = counter;
-      for(unsigned int j=0; j<nodes[i]->edgeIn.size(); j++)
-      {
-        edges[nodes[i]->edgeIn[j]]->segment = counter;
-      }
-      for(unsigned int j=0; j<nodes[i]->edgeOut.size(); j++)
-      {
-        edges[nodes[i]->edgeOut[j]]->segment = counter;
-      }
-      counter++;
-    }
-  }
-  numberSegment = counter;
-
-  // Creating the edge vector of the segment graph
-  segmentEdgeVector.clear();
-  for(unsigned int i=0; i<edges.size(); i++)
-  {
-    if(edges[i]->typeCode == 9) // 9: iso
-    {
-      int idx_from, idx_to;
-      idx_from = edges[i]->startNodeIndex;
-      idx_to = edges[i]->endNodeIndex;
-      segmentEdgeVector.push_back(nodes[idx_from]->segment);
-      segmentEdgeVector.push_back(nodes[idx_to]->segment);
-
-      // Filling up the Valves which segments are they connecting
-      edges[i]->setIntProperty("startSegment",nodes[idx_from]->segment);
-      edges[i]->setIntProperty("endSegment",nodes[idx_to]->segment);
-    }
-  }
-
-  segmentRank = calculateRank(segmentEdgeVector);
-
-  // calculating how much pipe lengths are in each segment
-  vector<double> Li(numberSegment,0.); // in meter
-  vector<double> li(numberSegment,0.); // dimensionless
-  relativePipeLength.resize(numberSegment,0.);
-  absolutePipeLength.resize(numberSegment,0.);
-  double sumL=0.; // in meter
-
-  for(int i=0; i<edges.size(); i++)
-  {
-      if(edges[i]->typeCode == 1 || edges[i]->typeCode == 0) // pipe, pipeCV
-      {
-        double L = edges[i]->getDoubleProperty("length");
-        Li[edges[i]->segment] += L;
-        sumL += L;
-      }
-  }
-  for(int i=0; i<numberSegment; i++)
-  {
-    li[i] = Li[i] / sumL;
-    relativePipeLength[i] = li[i];
-    absolutePipeLength[i] = Li[i];
-  }
+  if(sum>0.) for(int i=0;i<numberSegment;++i) relativePipeLength[i]=absolutePipeLength[i]/sum;
 }
 
 //--------------------------------------------------------------
 void Shutdown::openEverything()
 {
-  for(int i=0; i<numberEdges; i++)
-  {
-    if(edges[i]->status==0)
-      edges[i]->status = 1;
-  }
-  for(int i=0; i<numberNodes; i++)
-  {
-    if(nodes[i]->status==0)
-      nodes[i]->status = 1;
-  }
+  if(shutdownEdgeStatus.size()==edges.size())
+    for(size_t i=0;i<edges.size();++i) edges[i]->status=shutdownEdgeStatus[i];
+  if(shutdownNodeStatus.size()==nodes.size())
+    for(size_t i=0;i<nodes.size();++i) nodes[i]->status=shutdownNodeStatus[i];
+  shutdownEdgeStatus.clear();shutdownNodeStatus.clear();
 }
 
 //--------------------------------------------------------------
 vector<int> Shutdown::closeSegment(int segmentToClose)
 {
-  for(int i=0; i<edges.size(); i++)
-  {
-    if(edges[i]->segment == segmentToClose)
-    {
-      edges[i]->status = 0;
-    }
-    if(edges[i]->typeCode == 9) // 9: iso
-    {
-      if(edges[i]->getIntProperty("startSegment") == segmentToClose || edges[i]->getIntProperty("endSegment") == segmentToClose)
-      {
-        edges[i]->status = 0;
-      }
-    }
+  SolverTimer timer(timings.shutdown);
+  if(segmentToClose<0 || segmentToClose>=numberSegment) throw std::out_of_range("Invalid segment");
+  if(shutdownEdgeStatus.empty()) {
+    for(auto e:edges) shutdownEdgeStatus.push_back(e->status);
+    for(auto n:nodes) shutdownNodeStatus.push_back(n->status);
   }
-
-  for(int i=0; i<nodes.size(); i++)
-  {
-    if(nodes[i]->segment == segmentToClose)
-    {
-      nodes[i]->status = 0;
-    }
+  for(auto e:edges) {
+    bool close=e->segment==segmentToClose;
+    if(e->typeCode==9) close=nodes[e->startNodeIndex]->segment==segmentToClose || nodes[e->endNodeIndex]->segment==segmentToClose;
+    if(close) e->status=-1;
   }
-
-  //vector<int> closedSegment = closeDisconnectedParts();
-  vector<int> closedSegment = closeDisconnectedSegments(segmentToClose);
-
-  return closedSegment;
+  for(auto n:nodes) if(n->segment==segmentToClose) n->status=0;
+  return closeDisconnectedSegments(segmentToClose);
 }
 
 //--------------------------------------------------------------
 vector<int> Shutdown::closeDisconnectedSegments(int segmentToClose)
 {
-  vector<int> sac; // segments closed additionally
-  
-
-  // building the segment edge vector without the closed segment 
-  vector<int> ev; // new segment edge vector
-  for(int i=0; i<segmentEdgeVector.size(); i+=2)
-  {
-    if(segmentEdgeVector[i] != segmentToClose && segmentEdgeVector[i+1] != segmentToClose)
-    {
-      ev.push_back(segmentEdgeVector[i]);
-      ev.push_back(segmentEdgeVector[i+1]);
-    }
-    if(segmentEdgeVector[i+1] == segmentToClose && segmentRank[segmentEdgeVector[i]] == 1)
-    {
-      sac.push_back(segmentEdgeVector[i]);
-    }
-    if(segmentEdgeVector[i] == segmentToClose && segmentRank[segmentEdgeVector[i+1]] == 1)
-    {
-      sac.push_back(segmentEdgeVector[i+1]);
-    }
-  }
-
-  // collecting the pressured segments
-  vector<int> pi;
-  for(int i=0; i<poolIndex.size(); i++)
-  {
-    pi.push_back(edges[poolIndex[i]]->segment);
-  }
-  for(int i=0; i<presIndex.size(); i++)
-  {
-    pi.push_back(edges[presIndex[i]]->segment);
-  }
-
-  // there might be more
-  pi = unique(pi);
-
-  vector<int> sac2;
-  // clearing pressured segemnts from additionally closed segments
-  for(int i=0; i<sac.size(); i++)
-  {
-    bool ispres=false;
-    for(int j=0; j<pi.size(); j++)
-    {
-      if(sac[i] == pi[j])
-      {
-        ispres = true;
-      }
-    }
-    if(!ispres)
-    {
-      sac2.push_back(sac[i]);
-    }
-  }
-
-  vector<vector<int> > ss = segmenter(ev); // segments of new segment vector
-
-  // searching the segments that are not connecting to pressure source
-  for(int i=0; i<ss.size(); i++)
-  {
-    bool ispres = false;
-    for(int j=0; j<ss[i].size(); j++)
-    {
-      for(int k=0; k<pi.size(); k++)
-      {
-        if(ss[i][j] == pi[k])
-        {
-          ispres = true;
-        }
-      }
-    }
-    if(!ispres)
-    {
-      for(int j=0; j<ss[i].size(); j++)
-      {
-        sac2.push_back(ss[i][j]);
-      }
-    }
-  }
-
-  sac2 = unique(sac2);
-
-  // closing nodes and edges
-  for(int i=0; i<numberNodes; i++)
-  {
-    for(int j=0; j<sac2.size(); j++)
-    {
-      if(nodes[i]->segment == sac2[j])
-      {
-        nodes[i]->status = 0;
-        break;
-      }
-    }
-  }
-
-  for(int i=0; i<numberEdges; i++)
-  {
-    for(int j=0; j<sac2.size(); j++)
-    {
-      if(edges[i]->segment == sac2[j])
-      {
-        edges[i]->status = 0;
-        break;
-      }
-      if(edges[i]->typeCode == 9)
-      {
-        if(edges[i]->getIntProperty("startSegment") == sac2[j] || edges[i]->getIntProperty("endSegment") == sac2[j])
-        {
-          edges[i]->status = 0;
-        }
-      }
-    }
-  }
-
-  return sac2;
+  vector<int> all=closeDisconnectedParts(),additional;
+  for(int s:all) if(s!=segmentToClose) additional.push_back(s);
+  return additional;
 }
 
 //--------------------------------------------------------------
 vector<int> Shutdown::closeDisconnectedParts()
 {
-  // build up edge vector that contains the isolation valves as well
-  vector<int> edgeVectorWithValves;
-  vector<vector<int> > tmp(2);
-  vector<int> pressurePrescribed;
-  for(int i=0; i<edges.size(); i++)
-  {
-    if(edges[i]->status > 0)
-    {
-      int typeCode = edges[i]->typeCode;
-      if(typeCode != -1 && typeCode != -2)  // -2: pp, -1: pool
-      {
-        edgeVectorWithValves.push_back(edges[i]->startNodeIndex);
-        edgeVectorWithValves.push_back(edges[i]->endNodeIndex);
-      }
-      else
-      {
-        pressurePrescribed.push_back(edges[i]->startNodeIndex);
-      }
+  if(shutdownEdgeStatus.empty()) {
+    for(auto e:edges) shutdownEdgeStatus.push_back(e->status);
+    for(auto n:nodes) shutdownNodeStatus.push_back(n->status);
+  }
+  // Traverse the actual open graph, so multiple simultaneous closures and
+  // originally closed pipes/valves are respected.
+  vector<vector<int>> adj(numberNodes);
+  vector<bool> reached(numberNodes,false);std::queue<int> queue;
+  for(auto e:edges) if(e->status>0) {
+    int a=e->startNodeIndex;
+    if(e->numberNode==1 && nodes[a]->status>0) {if(!reached[a]){reached[a]=true;queue.push(a);}}
+    if(e->numberNode==2) {
+      int b=e->endNodeIndex;
+      if(nodes[a]->status>0 && nodes[b]->status>0) {adj[a].push_back(b);adj[b].push_back(a);}
     }
   }
-
-  // checking the integrity
-  vector<vector<int> > segmentVectorWithValves = segmenter(edgeVectorWithValves);
-
-  vector<int> closedSegment;
-  // if we have more than one "part", checking which ones have pressure prescribed
-  if(segmentVectorWithValves.size()>1)
-  {
-    vector<bool> isPressurePrescribed(segmentVectorWithValves.size(),false);
-    for(int k=0; k<pressurePrescribed.size(); k++)
-    {
-      for(int i=0; i<segmentVectorWithValves.size(); i++)
-      {
-        for(int j=0; j<segmentVectorWithValves[i].size(); j++)
-        {
-          if(segmentVectorWithValves[i][j] == pressurePrescribed[k])
-          {
-            isPressurePrescribed[i] = true;
-          }
-        }
-      }
-    }
-
-    // closing the nodes those are not connected to pressure node
-    for(int i=0; i<isPressurePrescribed.size(); i++)
-    {
-      if(!isPressurePrescribed[i])
-      {
-        closedSegment.push_back(nodes[segmentVectorWithValves[i][0]]->segment);
-        for(int j=0; j<segmentVectorWithValves[i].size(); j++)
-        {
-          nodes[segmentVectorWithValves[i][j]]->status = 0;
-        }
-      }
-    }
-
-    // closing the edges as well
-    for(int i=0; i<edges.size(); i++)
-    {
-      int idx_from = edges[i]->startNodeIndex;
-      if(nodes[idx_from]->status < 1)
-        edges[i]->status = 0;
-    }
-  }
-
-  return closedSegment;
+  while(!queue.empty()) {int a=queue.front();queue.pop();for(int b:adj[a]) if(!reached[b]) {reached[b]=true;queue.push(b);}}
+  vector<bool> closed(numberSegment,false);
+  for(int i=0;i<numberNodes;++i) if(!reached[i]) {nodes[i]->status=0;closed[nodes[i]->segment]=true;}
+  for(auto e:edges) if(!reached[e->startNodeIndex] || (e->numberNode==2 && !reached[e->endNodeIndex])) e->status=-1;
+  vector<int> result;for(int s=0;s<numberSegment;++s) if(closed[s]) result.push_back(s);
+  return result;
 }
 
 //--------------------------------------------------------------

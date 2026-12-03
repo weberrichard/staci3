@@ -56,98 +56,65 @@ HydraulicSolver::~HydraulicSolver(){}
 //--------------------------------------------------------------
 bool HydraulicSolver::solveSystem()
 {
-  double e_mp, e_p, e_mp_r, e_p_r;
-  int iter;
-  bool isConv;
-  vector<int> changedIndex;
-  
-  e_mp = 1e10, e_p = 1e10, e_mp_r = 1e10, e_p_r = 1e10;
-  iter = 0;
-  isConv = false;
-
-  updateJacobian();
-
-  computeError(f, e_mp, e_p, e_mp_r, e_p_r, isConv);
-
-  if(printLevel > 2)
-    iterInfo(iter, e_mp, e_p, changedIndex);
-
-  while((iter<maxIterationNumber+1) && !isConv)
-  {
-    //checkJacobianMatrix();
-    linearSolver(); // Solving Jac*dx = f
-
-    changedIndex = edgeStatusUpdate();
-    if(changedIndex.size() > 0)
-      isConv = false;
-
+  SolverTimer timer(timings.hydraulics);
+  ++timings.solves;
+  const auto initial=captureState();
+  relaxationFactor=1.;
+  bool converged=false;
+  double em=1e10,ep=1e10,emOld=1e10,epOld=1e10;
+  for(int iter=0;iter<=maxIterationNumber;++iter) {
     updateJacobian();
-    computeError(f, e_mp, e_p, e_mp_r, e_p_r, isConv);
-
-    if(printLevel > 2)
-      iterInfo(iter+1, e_mp, e_p, changedIndex);
-    if(printLevel > 3)
-      iterInfoDetail();
-
-    if(isConv)
-    {
-      changedIndex = edgeStatusUpdate(); // last check after convergence
-      if(changedIndex.size() > 0) // edges status change found
-      {
-        updateJacobian();
-        isConv = false;
-      }
-      else // everything converged and statuses not changed
-      {
-        break;
-      }
+    computeError(f,em,ep,emOld,epOld,converged);
+    if(printLevel>2) iterInfo(iter,em,ep,vector<int>());
+    if(printLevel>3) iterInfoDetail();
+    if(!f.allFinite()) break;
+    if(converged) {
+      if(edgeStatusUpdate().empty()) break;
+      converged=false;
+      updateJacobian();
     }
-    
-    if(iter>1)
-      updateRelaxationFactor(e_mp, e_p, e_mp_r, e_p_r);
-
-    iter++;
+    if(iter==maxIterationNumber || !linearSolver()) {converged=false;break;}
+    ++timings.iterations;
+    edgeStatusUpdate();
+    if(iter>1) updateRelaxationFactor(em,ep,emOld,epOld);
   }
-
-  if(iter > maxIterationNumber)
-  {
-    if(printLevel > 2)
-    {
-      iterInfo(iter, e_mp, e_p, changedIndex);
-      iterInfoDetail();
-    }
-    isConv = false;
+  if(!converged) { ++timings.failures; restoreState(initial); }
+  else {
+    for(int i=0;i<numberEdges;++i) edges[i]->volumeFlowRate=x(i);
+    for(int i=0;i<numberNodes;++i) nodes[i]->head=x(numberEdges+i);
+    checkPumpOperatingPoint();
   }
-  else
-  {
-    for(int i=0; i<numberEdges; i++)
-    {
-      edges[i]->volumeFlowRate = x(i);
-    }
-    for(int i=0; i<numberNodes; i++)
-    { 
-      nodes[i]->head = x(numberEdges + i);
-    }
-    relaxationFactor = 1.0;
-  }
-
-  // Checking the pumps
-  checkPumpOperatingPoint();
-  
-  return isConv;
+  relaxationFactor=1.;
+  return converged;
 }
 
 //--------------------------------------------------------------
-void HydraulicSolver::linearSolver()
+bool HydraulicSolver::linearSolver()
 {
+  { SolverTimer timer(timings.factorization); solver.factorize(jacobianMatrix); }
+  if(solver.info()!=Eigen::Success) return false;
   VectorXd dx;
-  dx.resize(numberEquations);
-  solver.factorize(jacobianMatrix); // performing LU decomposition
-  //cout << endl << "EIGEN FACTORIZE: " << solver.info() << endl;
-  //cout << endl << "JAC DET        : " << solver.absDeterminant() << endl;
-  //cout << endl << solver.lastErrorMessage() << endl;
-  dx = solver.solve(-f); // Solving Jac*dx = -f
-  x += relaxationFactor*dx; // x_i+1 = x_i + relax*dx (~0.1<relax<~1.0)
+  { SolverTimer timer(timings.backsolve); dx=solver.solve(-f); }
+  if(solver.info()!=Eigen::Success || !dx.allFinite()) return false;
+  VectorXd next=x+relaxationFactor*dx;
+  if(!next.allFinite()) return false;
+  if(!isPressureDemand && !isLeakage) {x=next;return true;}
+  // Keep a Newton step from jumping across the pressure-demand cutoff.
+  // Use dimensionless residuals so continuity and energy have equal weight.
+  const VectorXd previous=x;
+  const double merit=std::hypot(f.head(numberEdges).norm()/maxPressureError,
+                              f.tail(numberNodes).norm()/maxMassFlowError);
+  double step=relaxationFactor;
+  for(int trial=0;trial<24;++trial) {
+    x=previous+step*dx;
+    updateJacobian();
+    const double candidate=std::hypot(f.head(numberEdges).norm()/maxPressureError,
+                                     f.tail(numberNodes).norm()/maxMassFlowError);
+    if(f.allFinite() && candidate<merit*(1.-1e-4*step)) return true;
+    step*=.5;
+  }
+  x=previous;
+  return false;
 }
 
 //--------------------------------------------------------------
@@ -198,12 +165,13 @@ void HydraulicSolver::buildJacobian()
       jacobianMatrix.insert(numberEdges + i, nodes[i]->edgeOut[j]) = funcDer(1+nIn+j);
     }
   }
-  solver.analyzePattern(jacobianMatrix);
+  { SolverTimer timer(timings.symbolic); solver.analyzePattern(jacobianMatrix); }
 }
 
 //--------------------------------------------------------------
 void HydraulicSolver::updateJacobian()
 {
+  SolverTimer timer(timings.assembly);
   for(int i=0; i<numberEdges; i++)
   {
     VectorXd funcDer = getEdgeFunction(i);
@@ -318,8 +286,7 @@ void HydraulicSolver::computeError(const VectorXd &f, double & e_mp, double & e_
   e_mp = (f.tail(numberNodes)).norm();
 
   // Checking the convergence
-  if ((e_p < maxPressureError) && (e_mp < maxMassFlowError)) 
-    convergence = true;
+  convergence = f.allFinite() && e_p < maxPressureError && e_mp < maxMassFlowError;
 }
 
 //--------------------------------------------------------------
@@ -398,6 +365,10 @@ void HydraulicSolver::initialization()
   {
     edges[poolIndex[i]]->initialization(1, sumCons/np);
   }
+  numberEquations=numberEdges+numberNodes;
+  x.resize(numberEquations); f.resize(numberEquations);
+  for(int i=0;i<numberEdges;++i) x(i)=edges[i]->volumeFlowRate;
+  for(int i=0;i<numberNodes;++i) x(numberEdges+i)=nodes[i]->head;
 }
 
 //--------------------------------------------------------------
@@ -456,25 +427,29 @@ void HydraulicSolver::checkPumpOperatingPoint()
 {
   for(int i=0; i<pumpIndex.size(); i++)
   {
-    edges[i]->checkPump();
+    edges[pumpIndex[i]]->checkPump();
   }
 }
 
 //--------------------------------------------------------------
 vector<int> HydraulicSolver::edgeStatusUpdate()
 {
+  SolverTimer timer(timings.status);
   vector<int> changedIndex;
   // checking the pipes with check valves
   for(int i=0; i<pipeCVIndex.size(); i++)
   {
-    int idx = pipeCVIndex[i]; // index of the pipe with cv in the edges list
+    int idx = std::abs(pipeCVIndex[i]); // index of the pipe with cv in the edges list
+    if(edges[idx]->status < 0 || edges[idx]->status_fix) continue;
     int ii = edges[idx]->startNodeIndex;
     int ij = edges[idx]->endNodeIndex;
+    int direction=pipeCVDirection.size()==edges.size() ? pipeCVDirection[idx] : 1;
+    if(direction<0) std::swap(ii,ij);
     double pi = x(numberEdges + ii);
     double pj = x(numberEdges + ij);
     double hi = nodes[ii]->geodeticHeight;
     double hj = nodes[ij]->geodeticHeight;
-    double vf = x(idx);
+    double vf = direction*x(idx);
     int status = edges[idx]->status;
 
     if(abs(pi+hi - pj-hj) > headTolerance)
@@ -519,7 +494,8 @@ vector<int> HydraulicSolver::edgeStatusUpdate()
 
   for(int i=0; i<valveIndex.size(); i++)
   {
-    int idx = valveIndex[i]; // index of the valves in the edges list
+    int idx = valveIndex[i];
+    if(edges[idx]->status < 0 || edges[idx]->status_fix) continue; // index of the valves in the edges list
     int ii = edges[idx]->startNodeIndex;
     int ij = edges[idx]->endNodeIndex;
     double pi = x(numberEdges + ii);
@@ -688,7 +664,7 @@ vector<int> HydraulicSolver::edgeStatusUpdate()
           nodes[edges[idx]->endNodeIndex]->status = 1;
           if(edges[idx]->status == 2)
           {
-            x(numberEdges + ij) = setting;
+            x(idx) = setting;
           }
         }
       }
@@ -814,7 +790,7 @@ void HydraulicSolver::addNewISOValves(vector<string> valveName, vector<int> pipe
   {
     int pi = pipeISO[i]; // pipe index
     int ns = nodeIDtoIndex(edges[pi]->startNodeName); // start node index
-    int ne = nodeIDtoIndex(edges[pi]->startNodeName); // end node index
+    int ne = nodeIDtoIndex(edges[pi]->endNodeName); // end node index
     double x = (nodes[ns]->xPosition + nodes[ne]->xPosition)*.5; // coordinates of additional node
     double y = (nodes[ns]->yPosition + nodes[ne]->yPosition)*.5;
     string newNode = valveName[i] + "_N";
@@ -885,7 +861,7 @@ void HydraulicSolver::addNewPRVValves(vector<string> valveName, vector<int> pipe
   {
     int pi = pipeISO[i]; // pipe index
     int ns = nodeIDtoIndex(edges[pi]->startNodeName); // start node index
-    int ne = nodeIDtoIndex(edges[pi]->startNodeName); // end node index
+    int ne = nodeIDtoIndex(edges[pi]->endNodeName); // end node index
     double x = (nodes[ns]->xPosition + nodes[ne]->xPosition)*.5; // coordinates of additional node
     double y = (nodes[ns]->yPosition + nodes[ne]->yPosition)*.5;
     string newNode = valveName[i] + "_N";
@@ -997,88 +973,41 @@ void HydraulicSolver::deleteISOValves(vector<string> valveName)
 //--------------------------------------------------------------
 void HydraulicSolver::deleteISOValves(vector<int> valveIndex)
 {
-  vector<string> nodesToDelete;
-  vector<string> changeToNodes;
-  vector<double> nodeHeight;
-  for(unsigned int i=0; i<valveIndex.size(); i++)
-  { 
-    int idx = valveIndex[i];
-    nodesToDelete.push_back(edges[idx]->endNodeName);
-    changeToNodes.push_back(edges[idx]->startNodeName);
-    idx = nodeIDtoIndex(nodesToDelete[i]);
-    nodeHeight.push_back(nodes[idx]->geodeticHeight);
-    if(nodes[idx]->demand != 0.)
-    {
-      cout << endl << " !WARNING! Node " << nodes[idx]->name << " is to be deleted, while having " << nodes[idx]->demand << " demand" << endl;
-    }
+  if(valveIndex.empty()) return;
+  vector<int> parent(numberNodes); std::iota(parent.begin(),parent.end(),0);
+  auto root=[&](int n){while(parent[n]!=n){parent[n]=parent[parent[n]];n=parent[n];}return n;};
+  vector<bool> remove(numberEdges,false);
+  for(int idx:valveIndex) {
+    if(idx<0 || idx>=numberEdges || (edges[idx]->typeCode!=9 && edges[idx]->typeCode!=3))
+      throw std::invalid_argument("Only existing ISO/PRV valves can be contracted");
+    remove[idx]=true;
+    int from=root(edges[idx]->startNodeIndex),to=root(edges[idx]->endNodeIndex);
+    if(from!=to) parent[to]=from;
   }
-
-  // deleting edges
-  for(unsigned int i=0; i<edges.size(); i++)
-  {
-    for(unsigned int j=0; j<valveIndex.size(); j++)
-    {
-      if(i == valveIndex[j])
-      {
-        edges.erase(edges.begin()+i);
-        i--;
-      }
-    }
+  for(int i=0;i<numberNodes;++i) if(root(i)!=i) {
+    if(nodes[i]->demand!=0. || std::any_of(nodes[i]->vDemand.begin(),nodes[i]->vDemand.end(),[](double d){return d!=0.;}))
+      throw std::invalid_argument("Cannot contract a demanded node; retain it explicitly");
+    if(std::abs(nodes[i]->geodeticHeight-nodes[root(i)]->geodeticHeight)>1e-8)
+      throw std::invalid_argument("Cannot contract valve endpoints at different elevations");
   }
-
-  // deleting unnecessary nodes
-  for(unsigned int i=0; i<nodes.size(); i++)
-  {
-    for(unsigned int j=0; j<nodesToDelete.size(); j++)
-    {
-      if(nodes[i]->name == nodesToDelete[j])
-      {
-        nodes.erase(nodes.begin()+i);
-        i--;
-      }
+  vector<Edge*> keptEdges;
+  for(int i=0;i<numberEdges;++i) {
+    Edge* e=edges[i];
+    if(remove[i]) {delete e;continue;}
+    int from=root(e->startNodeIndex);
+    e->startNodeName=nodes[from]->name; e->startHeight=nodes[from]->geodeticHeight;
+    if(e->numberNode==2) {
+      int to=root(e->endNodeIndex);
+      e->endNodeName=nodes[to]->name; e->endHeight=nodes[to]->geodeticHeight;
     }
+    keptEdges.push_back(e);
   }
-
-  // changing deleted nodes
-  for(unsigned int i=0; i<edges.size(); i++)
-  {
-    for(unsigned int j=0; j<nodesToDelete.size(); j++)
-    {
-      if(edges[i]->startNodeName == nodesToDelete[j])
-      {
-        edges[i]->startNodeName = changeToNodes[j];
-        edges[i]->startHeight = nodeHeight[j];
-      }
-      if(edges[i]->endNodeName == nodesToDelete[j])
-      {
-        edges[i]->endNodeName = changeToNodes[j];
-        edges[i]->endHeight = nodeHeight[j];
-      }
-    }
-  }
-
-  numberNodes = nodes.size();
-  numberEdges = edges.size();
-  numberEquations = numberEdges + numberNodes;
-
-  buildSystem();
-
-  buildIndexing();
-
-  // giving initial values to head and volume flow rates
-  initialization();
-
-  // resizing Eigen vectors
-  x.resize(numberEquations);
-  f.resize(numberEquations);
-
-  // Setting initial conditions to x vector
-  for(int i=0; i<numberEdges; i++)
-    x(i) = edges[i]->volumeFlowRate;
-  for(int i=0; i<numberNodes; i++)
-    x(numberEdges + i) = nodes[i]->head;
-
-  buildJacobian(); // building the Jacobian matrix
+  edges.swap(keptEdges);
+  vector<Node*> keptNodes;
+  for(int i=0;i<numberNodes;++i) {if(root(i)==i) keptNodes.push_back(nodes[i]);else delete nodes[i];}
+  nodes.swap(keptNodes);
+  numberNodes=nodes.size(); numberEdges=edges.size();
+  buildSystem();buildIndexing();initialization();buildJacobian();
 }
 //--------------------------------------------------------------
 void HydraulicSolver::deletePRVValves(vector<string> valveName)
@@ -1096,86 +1025,22 @@ void HydraulicSolver::deletePRVValves(vector<string> valveName)
 //--------------------------------------------------------------
 void HydraulicSolver::deletePRVValves(vector<int> valveIndex)
 {
-  vector<string> nodesToDelete;
-  vector<string> changeToNodes;
-  vector<double> nodeHeight;
-  for(unsigned int i=0; i<valveIndex.size(); i++)
-  { 
-    int idx = valveIndex[i];
-    nodesToDelete.push_back(edges[idx]->endNodeName);
-    changeToNodes.push_back(edges[idx]->startNodeName);
-    idx = nodeIDtoIndex(nodesToDelete[i]);
-    nodeHeight.push_back(nodes[idx]->geodeticHeight);
-    if(nodes[idx]->demand != 0.)
-    {
-      cout << endl << " !WARNING! Node " << nodes[idx]->name << " is to be deleted, while having " << nodes[idx]->demand << " demand" << endl;
-    }
-  }
-
-  // deleting edges
-  for(unsigned int i=0; i<edges.size(); i++)
-  {
-    for(unsigned int j=0; j<valveIndex.size(); j++)
-    {
-      if(i == valveIndex[j])
-      {
-        edges.erase(edges.begin()+i);
-        i--;
-      }
-    }
-  }
-
-  // deleting unnecessary nodes
-  for(unsigned int i=0; i<nodes.size(); i++)
-  {
-    for(unsigned int j=0; j<nodesToDelete.size(); j++)
-    {
-      if(nodes[i]->name == nodesToDelete[j])
-      {
-        nodes.erase(nodes.begin()+i);
-        i--;
-      }
-    }
-  }
-
-  // changing deleted nodes
-  for(unsigned int i=0; i<edges.size(); i++)
-  {
-    for(unsigned int j=0; j<nodesToDelete.size(); j++)
-    {
-      if(edges[i]->startNodeName == nodesToDelete[j])
-      {
-        edges[i]->startNodeName = changeToNodes[j];
-        edges[i]->startHeight = nodeHeight[j];
-      }
-      if(edges[i]->endNodeName == nodesToDelete[j])
-      {
-        edges[i]->endNodeName = changeToNodes[j];
-        edges[i]->endHeight = nodeHeight[j];
-      }
-    }
-  }
-
-  numberNodes = nodes.size();
-  numberEdges = edges.size();
-  numberEquations = numberEdges + numberNodes;
-
-  buildSystem();
-
-  buildIndexing();
-
-  // giving initial values to head and volume flow rates
-  initialization();
-
-  // resizing Eigen vectors
-  x.resize(numberEquations);
-  f.resize(numberEquations);
-
-  // Setting initial conditions to x vector
-  for(int i=0; i<numberEdges; i++)
-    x(i) = edges[i]->volumeFlowRate;
-  for(int i=0; i<numberNodes; i++)
-    x(numberEdges + i) = nodes[i]->head;
-
-  buildJacobian(); // building the Jacobian matrix
+  deleteISOValves(valveIndex);
+}HydraulicSolver::HydraulicState HydraulicSolver::captureState() const {
+  SolverTimer timer(timings.stateCopy);
+  HydraulicState s; s.checkValves=pipeCVIndex;s.checkDirections=pipeCVDirection;s.unknowns=x; s.pressureDemand=isPressureDemand; s.leakage=isLeakage;
+  for(auto n:nodes) s.nodes.push_back(n->captureHydraulicState());
+  for(auto e:edges) {s.status.push_back(e->status);s.flows.push_back(e->volumeFlowRate);s.settings.push_back(e->setting);}
+  for(int i:presIndex) s.sourceHeads.push_back(edges[i]->getDoubleProperty("head"));
+  for(int i:poolIndex) s.poolLevels.push_back(edges[i]->getDoubleProperty("waterLevel"));
+  return s;
+}void HydraulicSolver::restoreState(const HydraulicState& s) {
+  if(s.nodes.size()!=nodes.size() || s.status.size()!=edges.size()) throw std::invalid_argument("State topology mismatch");
+  SolverTimer timer(timings.stateCopy);
+  pipeCVIndex=s.checkValves;pipeCVDirection=s.checkDirections;
+  x=s.unknowns;isPressureDemand=s.pressureDemand;isLeakage=s.leakage;
+  for(size_t i=0;i<nodes.size();++i) nodes[i]->restoreHydraulicState(s.nodes[i]);
+  for(size_t i=0;i<edges.size();++i) {edges[i]->status=s.status[i];edges[i]->volumeFlowRate=s.flows[i];edges[i]->setting=s.settings[i];}
+  for(size_t i=0;i<presIndex.size();++i) edges[presIndex[i]]->setDoubleProperty("head",s.sourceHeads[i]);
+  for(size_t i=0;i<poolIndex.size();++i) edges[poolIndex[i]]->setDoubleProperty("waterLevel",s.poolLevels[i]);
 }
