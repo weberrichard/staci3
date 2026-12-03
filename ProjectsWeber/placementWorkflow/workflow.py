@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Reproducible, private placement -> common evaluator -> gamma/count figure."""
+import argparse
+import csv
+import fcntl
+import hashlib
+import importlib.metadata
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import random
+import re
+import statistics
+import subprocess
+import time
+from types import SimpleNamespace
+from collections import defaultdict
+from methods import STRATEGIES, OBJECTIVES, canonical, n_rule, n_minus_one
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def json_hash(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def write_json(path, value):
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def external_output(path):
+    path = Path(path).resolve()
+    if any((p / ".git").exists() for p in (path, *path.parents)):
+        raise ValueError("Run outputs must be outside every Git worktree")
+    return path
+
+
+class EvaluationFailed(RuntimeError):
+    pass
+
+
+class Evaluator:
+    def __init__(self, config, output, context_hash, input_hash, binary_hash):
+        self.config, self.output, self.context_hash = config, output, context_hash
+        self.input_hash, self.binary_hash = input_hash, binary_hash
+        self.counts = dict(requests=0, cache_hits=0, executed=0, hydraulic_solves=0, failures=0)
+
+    def verify_context(self):
+        if digest(self.config["input"]) != self.input_hash:
+            raise RuntimeError("Input changed during the run")
+        if digest(self.config["evaluator"]) != self.binary_hash:
+            raise RuntimeError("Evaluator changed during the run")
+
+    def call(self, action, result, selection=None, fidelity="full"):
+        self.verify_context()
+        command = [self.config["evaluator"], "--action", action, "--input", self.config["input"],
+                   "--output", str(result), "--policy", self.config["candidate_policy"], "--fidelity", fidelity]
+        if selection is not None:
+            command += ["--selection", str(selection)]
+        for key in ("desired_pressure", "min_pressure", "pd_exponent"):
+            command += ["--" + key.replace("_", "-"), str(self.config["physics"][key])]
+        result.parent.mkdir(parents=True, exist_ok=True)
+        with result.with_suffix(".log").open("w", encoding="utf-8") as log:
+            try:
+                process = subprocess.run(command, cwd=result.parent, stdin=subprocess.DEVNULL,
+                                         stdout=log, stderr=subprocess.STDOUT,
+                                         timeout=self.config["evaluation_timeout_s"])
+            except subprocess.TimeoutExpired:
+                write_json(result, {"status": "failed", "error": "Evaluator timeout"})
+                return json.loads(result.read_text())
+        if not result.exists():
+            write_json(result, {"status": "failed", "error": f"Evaluator exited {process.returncode} without a result"})
+        data = json.loads(result.read_text())
+        if process.returncode != 0 and data.get("status") == "ok":
+            data = {"status":"failed", "error":f"Evaluator exited {process.returncode} after writing a success result"}
+            write_json(result, data)
+        return data
+
+    def evaluate(self, positions=None, fidelity="full", original=False):
+        self.verify_context()
+        self.counts["requests"] += 1
+        layout = "original" if original else sorted(positions)
+        layout_hash = json_hash({"context": self.context_hash, "layout": layout})
+        directory = self.output / "evaluations" / layout_hash
+        result = directory / (fidelity + ".json")
+        if fidelity == "approx" and (directory / "full.json").exists():
+            candidate = json.loads((directory / "full.json").read_text())
+            if candidate.get("status") == "ok":
+                result = directory / "full.json"
+        hit = result.exists()
+        if hit:
+            data = json.loads(result.read_text()); self.counts["cache_hits"] += 1
+        else:
+            directory.mkdir(parents=True, exist_ok=True)
+            selection = directory / "selection.ids"
+            if not original:
+                selection.write_text("".join(f"{i}\n" for i in positions), encoding="utf-8")
+            data = self.call("original" if original else "evaluate", result,
+                             None if original else selection, fidelity)
+            self.counts["executed"] += 1
+            self.counts["hydraulic_solves"] += data.get("hydraulic_solves", 0)
+        with (self.output / "evaluation_trace.jsonl").open("a", encoding="utf-8") as trace:
+            trace.write(json.dumps({"layout_sha256": layout_hash, "fidelity": fidelity,
+                                    "cache_hit": hit, "status": data.get("status")}) + "\n")
+        if data.get("status") != "ok":
+            self.counts["failures"] += 1
+            raise EvaluationFailed(f"{data.get('error', 'Evaluator failed')}: {result}")
+        expected = ("gamma_approx", "sigma_gamma_approx") + (("gamma", "sigma_gamma") if fidelity == "full" else ())
+        if any(not isinstance(data.get(k), (int, float)) or not math.isfinite(data[k]) for k in expected):
+            raise EvaluationFailed(f"Nonfinite/missing metric: {result}")
+        if not original and data["actual_valves"] != len(positions):
+            raise EvaluationFailed("Actual installed valve count mismatch")
+        return data, layout_hash, hit
+
+
+def validate(raw):
+    allowed = {"schema_version", "input", "evaluator", "candidate_policy", "budgets", "seeds",
+               "methods", "physics", "max_objective_evaluations", "evaluation_timeout_s", "title"}
+    if set(raw) - allowed or raw.get("schema_version") != 1:
+        raise ValueError("Unknown config field or schema version")
+    config = dict(raw)
+    for key in ("input", "evaluator"):
+        config[key] = str(Path(config[key]).resolve(strict=True))
+    if not os.access(config["evaluator"], os.X_OK):
+        raise ValueError("Evaluator is not executable")
+    config.setdefault("candidate_policy", "junction_ends")
+    if config["candidate_policy"] not in ("junction_ends", "all_pipe_ends"):
+        raise ValueError("Unknown candidate policy")
+    config.setdefault("physics", {"desired_pressure": 10., "min_pressure": 0., "pd_exponent": 2.5})
+    physics = config["physics"]
+    if set(physics) != {"desired_pressure", "min_pressure", "pd_exponent"}:
+        raise ValueError("Incomplete/unknown physics parameters")
+    if not all(type(v) in (float, int) and math.isfinite(v) for v in physics.values()):
+        raise ValueError("Nonfinite physics parameter")
+    if not (0 <= physics["min_pressure"] < physics["desired_pressure"] and physics["pd_exponent"] > 0):
+        raise ValueError("Invalid pressure-demand parameters")
+    for key, default in (("max_objective_evaluations", 100), ("evaluation_timeout_s", 300)):
+        config.setdefault(key, default)
+        if type(config[key]) is not int or config[key] <= 0:
+            raise ValueError(f"{key} must be a positive integer")
+    if (not isinstance(config["seeds"], list) or not config["seeds"]
+            or any(type(s) is not int or s < 0 for s in config["seeds"])
+            or len(set(config["seeds"])) != len(config["seeds"])):
+        raise ValueError("Seeds must be unique nonnegative integers")
+    ids = set()
+    for method in config["methods"]:
+        if set(method) - {"id", "strategy", "objective", "placements"}:
+            raise ValueError("Unknown method field")
+        name, strategy = method["id"], method["strategy"]
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", name) or name in ids or name in ("original", "N", "N_minus_one"):
+            raise ValueError("Invalid, duplicate or reserved method ID")
+        ids.add(name)
+        if strategy not in STRATEGIES or method.get("objective", "gamma") not in OBJECTIVES:
+            raise ValueError("Unknown strategy/objective")
+        if strategy == "external":
+            method["placements"] = str(Path(method["placements"]).resolve(strict=True))
+    if not config["methods"]:
+        raise ValueError("At least one comparison method is required")
+    return config
+
+
+def prepare(config, output):
+    source_files = [Path(__file__), Path(__file__).with_name("methods.py")]
+    identity = {"config": config, "input_sha256": digest(config["input"]),
+                "evaluator_sha256": digest(config["evaluator"]), "python": platform.python_version(),
+                "workflow_sources": {p.name: digest(p) for p in source_files},
+                "external_sha256": {m["id"]: digest(m["placements"]) for m in config["methods"] if m["strategy"] == "external"}}
+    context_hash = json_hash(identity)
+    manifest = output / "manifest.json"
+    if manifest.exists() and json.loads(manifest.read_text())["context_sha256"] != context_hash:
+        raise ValueError("Run context changed: use a new output directory")
+    evaluator = Evaluator(config, output, context_hash, identity["input_sha256"], identity["evaluator_sha256"])
+    data = evaluator.call("describe", output / "catalog.json")
+    if data.get("status") != "ok":
+        raise EvaluationFailed(data.get("error", "Normalization failed"))
+    ids = [c["id"] for c in data["candidates"]]
+    if ids != list(range(len(ids))):
+        raise ValueError("Catalog IDs are not canonical")
+    n = len(n_rule(data)); budgets = []
+    for item in config["budgets"]:
+        if type(item) is int:
+            k = item
+        elif isinstance(item, str) and re.fullmatch(r"N(?:-[0-9]+)?", item):
+            k = n - (int(item[2:]) if "-" in item else 0)
+        else:
+            raise ValueError("Budget must be an integer or N/N-<integer>")
+        if not 0 <= k <= len(ids):
+            raise ValueError("Budget outside the candidate universe")
+        budgets.append(k)
+    budgets = sorted(set(budgets))
+    if not budgets:
+        raise ValueError("Empty budget grid")
+    estimates = {}
+    for method in config["methods"]:
+        if method["strategy"] == "greedy_removal":
+            if max(budgets) > n:
+                raise ValueError("Greedy-removal starts from N; requested count exceeds N")
+            estimates[method["id"]] = 1 + sum(range(min(budgets) + 1, n + 1))
+            if estimates[method["id"]] > config["max_objective_evaluations"]:
+                raise ValueError(f"{method['id']} needs {estimates[method['id']]} proposals per seed; increase the explicit cap or narrow the smoke grid")
+        else:
+            estimates[method["id"]] = 0
+    identity.update(context_sha256=context_hash, catalog_sha256=digest(output / "catalog.json"),
+                    resolved_budgets=budgets, n_rule_count=n, objective_proposals_per_seed=estimates)
+    git = subprocess.run(["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"], capture_output=True, text=True)
+    identity["git_revision"] = git.stdout.strip() if git.returncode == 0 else None
+    identity["package_versions"] = {}
+    for package in ("matplotlib", "numpy"):
+        try:identity["package_versions"][package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:identity["package_versions"][package] = None
+    for method in config["methods"]:
+        if method["strategy"] == "external":
+            for seed in config["seeds"]:
+                context = SimpleNamespace(catalog=data, budgets=budgets, seed=seed,
+                                          catalog_hash=identity["catalog_sha256"], input_hash=identity["input_sha256"])
+                list(STRATEGIES["external"](context, method))
+    write_json(manifest, identity)
+    return evaluator, data, identity
+
+
+def summarize(rows, output):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row["method"], row["kind"], row["n_valves"]].append(row)
+    summary = []
+    for (method, kind, count), members in sorted(groups.items()):
+        values = [m["gamma"] for m in members]
+        summary.append(dict(method=method, kind=kind, n_valves=count, n_samples=len(values),
+                            n_unique_layouts=len({m["layout_sha256"] for m in members}),
+                            gamma_mean=statistics.mean(values), gamma_min=min(values), gamma_max=max(values),
+                            gamma_std=statistics.stdev(values) if len(values) > 1 else 0.))
+    for filename, records in (("results.csv", rows), ("summary.csv", summary)):
+        with (output / filename).open("w", newline="", encoding="utf-8") as target:
+            writer = csv.DictWriter(target, fieldnames=list(records[0])); writer.writeheader(); writer.writerows(records)
+    return summary
+
+
+def plot(summary, output, title):
+    os.environ["MPLCONFIGDIR"] = str(output / ".matplotlib")
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import MaxNLocator
+    fig, axis = plt.subplots(figsize=(8, 5))
+    for method in sorted({r["method"] for r in summary}):
+        points = sorted((r for r in summary if r["method"] == method), key=lambda r: r["n_valves"])
+        x, y = [r["n_valves"] for r in points], [r["gamma_mean"] for r in points]
+        lo, hi = [r["gamma_min"] for r in points], [r["gamma_max"] for r in points]
+        if points[0]["kind"] == "reference":
+            axis.errorbar(x, y, yerr=[[a-b for a,b in zip(y,lo)], [a-b for a,b in zip(hi,y)]],
+                          fmt={"original":"*", "N":"s", "N_minus_one":"^"}[method], capsize=3, markersize=8, label=method)
+        else:
+            line, = axis.plot(x, y, "o-", label=method)
+            axis.fill_between(x, lo, hi, color=line.get_color(), alpha=.15)
+    axis.set(xlabel="Number of isolation valves", ylabel="Length-weighted relative demand shortfall, γ", title=title)
+    axis.xaxis.set_major_locator(MaxNLocator(integer=True)); axis.grid(alpha=.25); axis.legend()
+    fig.text(.5, .005, "Lines: seed means; shading/error bars: observed min–max (not confidence intervals)", ha="center", fontsize=8)
+    fig.tight_layout(rect=(0, .025, 1, 1))
+    for extension in ("png", "svg"):
+        fig.savefig(output / ("vulnerability_vs_valves." + extension), dpi=180)
+    plt.close(fig)
+
+
+def execute(config, output):
+    evaluator, catalog, manifest = prepare(config, output)
+    write_json(output / "run_status.json", {"status":"running", "figure_valid":False})
+    rows, searches = [], {}
+
+    def record(method, kind, seed, positions, search_id=""):
+        data, key, hit = evaluator.evaluate(positions, original=positions is None)
+        count = data["actual_valves"]
+        if positions is not None:
+            positions = canonical(positions, count, len(catalog["candidates"]))
+            write_json(output / "placements" / f"{method}_{seed}_{count}.json",
+                       {"schema_version": 1, "catalog_sha256": manifest["catalog_sha256"],
+                        "method": method, "seed": seed, "n_valves": count, "positions": positions})
+        rows.append(dict(method=method, kind=kind, seed=seed, n_valves=count, gamma=data["gamma"],
+                         gamma_approx=data["gamma_approx"], sigma_gamma=data["sigma_gamma"],
+                         sigma_gamma_approx=data["sigma_gamma_approx"], segments=data["segment_count"],
+                         layout_sha256=key, search_id=search_id, final_cache_hit=hit,
+                         final_executed_hydraulic_solves=0 if hit else data["hydraulic_solves"]))
+
+    record("original", "reference", 0, None)
+    record("N", "reference", 0, n_rule(catalog))
+    for seed in config["seeds"]:
+        record("N_minus_one", "reference", seed, n_minus_one(catalog, random.Random(seed)))
+    for method in config["methods"]:
+        for seed in config["seeds"]:
+            start = time.perf_counter(); before = evaluator.counts.copy(); proposals = 0
+
+            def fitness(positions, objective):
+                nonlocal proposals
+                if proposals >= config["max_objective_evaluations"]:
+                    raise RuntimeError("Objective proposal budget exhausted")
+                proposals += 1
+                try:
+                    data, _, _ = evaluator.evaluate(positions, OBJECTIVES[objective])
+                    return data[objective]
+                except EvaluationFailed:
+                    return math.inf
+
+            context = SimpleNamespace(catalog=catalog, budgets=manifest["resolved_budgets"],
+                                      rng=random.Random(seed), seed=seed, fitness=fitness,
+                                      catalog_hash=manifest["catalog_sha256"], input_hash=manifest["input_sha256"])
+            placements = list(STRATEGIES[method["strategy"]](context, method))
+            if sorted(k for k, _ in placements) != manifest["resolved_budgets"]:
+                raise ValueError("Method did not return exactly one layout per requested budget")
+            search_id = f"{method['id']}:{seed}"
+            elapsed = time.perf_counter()-start
+            searches[search_id] = dict(method=method["id"], strategy=method["strategy"], seed=seed,
+                                       objective=method.get("objective", "gamma"),
+                                       workflow_proposals=proposals, generation_wall_s=elapsed,
+                                       optimizer_cost_known=method["strategy"]!="external",
+                                       optimizer_wall_s=None if method["strategy"]=="external" else elapsed,
+                                       **{k:evaluator.counts[k]-before[k] for k in before})
+            for k, positions in placements:
+                record(method["id"], "comparison", seed, canonical(positions, k, len(catalog["candidates"])), search_id)
+            write_json(output / "searches.json", searches)
+    evaluator.verify_context()
+    summary = summarize(rows, output)
+    plot(summary, output, config.get("title", "Isolation-valve placement workflow"))
+    write_json(output / "run_status.json", {"status": "complete", "rows": len(rows), "counts": evaluator.counts,
+                                            "context_sha256": manifest["context_sha256"], "figure_valid":True})
+    print(json.dumps({"status": "complete", "rows": len(rows), "counts": evaluator.counts,
+                      "budgets": manifest["resolved_budgets"]}))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("plan", "run", "smoke"))
+    parser.add_argument("--config"); parser.add_argument("--input"); parser.add_argument("--evaluator")
+    parser.add_argument("--output", required=True)
+    args = parser.parse_args(); output = external_output(args.output); output.mkdir(parents=True, exist_ok=True)
+    with (output / "run.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.command == "smoke":
+            if not args.input or not args.evaluator:
+                parser.error("smoke requires --input and --evaluator")
+            raw = dict(schema_version=1, input=args.input, evaluator=args.evaluator, budgets=["N-2", "N-1", "N"],
+                       seeds=[11, 23], candidate_policy="junction_ends", max_objective_evaluations=100,
+                       title="Workflow smoke test — not a method ranking",
+                       methods=[{"id":"random", "strategy":"random"},
+                                {"id":"criticality", "strategy":"greedy_removal", "objective":"gamma"},
+                                {"id":"sigma_approx_deletion", "strategy":"greedy_removal", "objective":"sigma_gamma_approx"}])
+            config = validate(raw)
+            if (output / "config.json").exists() and json.loads((output / "config.json").read_text()) != config:
+                raise ValueError("Existing smoke config differs; choose another output directory")
+            write_json(output / "config.json", config)
+        else:
+            if not args.config: parser.error("plan/run requires --config")
+            with open(args.config, encoding="utf-8") as source:config = validate(json.load(source))
+        try:
+            if args.command == "plan":
+                _, _, manifest = prepare(config, output)
+                print(json.dumps({key:manifest[key] for key in ("resolved_budgets", "n_rule_count", "objective_proposals_per_seed")}))
+            else:execute(config, output)
+        except Exception as error:
+            write_json(output / "run_status.json", {"status":"failed", "figure_valid":False, "error":str(error)})
+            raise
+
+
+if __name__ == "__main__":
+    main()
