@@ -147,6 +147,8 @@ Re-running the same command reproduces the selected layouts and reuses cached ev
 
 For a complete comparison use IDs `criticality` (`greedy_removal`, `gamma`) and `nsga2` (`investment_objective=valve_cost_eur`), a common candidate universe, and every integer K from zero through N. Repeated seeds account for optimizer variability and greedy tie breaks. The reference rules are always recorded separately. Greedy removal minimizes the next full gamma; subtracting the same current gamma from each candidate gives the identical least-increase choice.
 
+`searches/<method>/<seed>/greedy_progress.jsonl` persists every selected removal immediately, including its canonical placement and score. This is a private topology-bearing checkpoint, not a public result. A host deadline therefore does not lose a partially completed long removal path. A partial checkpoint must never be labelled a completed full curve.
+
 After the run completes:
 
 ```sh
@@ -154,6 +156,8 @@ python analyze.py --run /external/runs/experiment
 ```
 
 This does not launch hydraulics. It independently reconstructs each exact cost/gamma front from the full SQLite archive, checks the plotted best-per-K values against archive minima, verifies every greedy step is a one-valve removal with the minimum next gamma among all tested alternatives, and verifies monotone archive hypervolume and zero saved generation snapshots. It produces `analysis_summary.json`, aggregate `pooled_cost_front.csv`, `comparison_by_count.csv`, and `nsga2_convergence.png/.svg`. Reference comparisons use actual evaluated points within a cost budget or with no worse gamma, without inventing interpolation points. `analysis_status.json` must be complete with `report_valid=true`. Raw layouts/databases remain private. Report convergence diagnostics and actual termination reasons; a stable heuristic front is not proof of global optimality. Use a host-level total deadline and retain time for final validation and figure collection.
+
+`python compare.py --run /external/runs/a --run /external/runs/b --output /external/figures` creates consistent multi-panel cost and count plots from validated aggregate results only. Each panel starts at (0,0), uses the same gamma scale, shows both methods and all three reference rules, and states its seed count and candidate count. Very large complete fronts are thinned only for rendering; aggregate CSVs retain all supported points.
 
 The original design can lie outside the new-layout candidate universe and budget grid. It remains a reference point, not evidence of equal-budget algorithm performance. The smoke preset's few points and seeds must not be used to rank methods scientifically.
 

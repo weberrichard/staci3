@@ -214,6 +214,11 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(report["candidate_positions"],4)
         self.assertGreater(report["pooled_front_points"],1)
         self.assertTrue((output/"nsga2_convergence.png").stat().st_size>1000)
+        combined=self.root/"combined-figures"
+        process=subprocess.run([sys.executable,str(HERE/"compare.py"),"--run",str(output),"--output",str(combined)],
+                               capture_output=True,text=True,timeout=60)
+        self.assertEqual(process.returncode,0,process.stderr)
+        self.assertTrue((combined/"comparison_cost_all_networks.svg").stat().st_size>1000)
         front=next((output/"searches"/"nsga2").glob("*/pareto_front.jsonl"))
         records=[json.loads(line) for line in front.read_text().splitlines()]
         records[0]["gamma"]+=.1

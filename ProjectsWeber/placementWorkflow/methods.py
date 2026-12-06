@@ -6,6 +6,7 @@ Legacy optimizer exports can still enter via External.
 import json
 import math
 from collections import defaultdict
+from pathlib import Path
 from nsga2 import nsga2_placements
 
 OBJECTIVES = {"gamma": "full", "sigma_gamma": "full",
@@ -55,7 +56,19 @@ def greedy_removal(context, options):
     current = n_rule(context.catalog)
     if max(context.budgets) > len(current):
         raise ValueError("Greedy-removal budgets cannot exceed its N-rule initial layout")
-    context.fitness(current, objective)
+    current_score = context.fitness(current, objective)
+    progress = None
+    if hasattr(context, "search_directory"):
+        progress = Path(context.search_directory)/"greedy_progress.jsonl"
+        progress.parent.mkdir(parents=True, exist_ok=True)
+        progress.write_text("", encoding="utf-8")
+    def checkpoint(removed=None):
+        if progress is not None:
+            with progress.open("a", encoding="utf-8") as target:
+                target.write(json.dumps({"n_valves":len(current), "positions":current,
+                                         "objective":objective, "score":current_score,
+                                         "removed":removed}, allow_nan=False)+"\n")
+    checkpoint()
     if len(current) in context.budgets:
         yield len(current), current.copy()
     while len(current) > min(context.budgets):
@@ -69,7 +82,9 @@ def greedy_removal(context, options):
         tied = [removed for score, removed in trials
                 if math.isclose(score, best, rel_tol=1e-12, abs_tol=1e-14)]
         removed = context.rng.choice(sorted(tied))
+        current_score = next(score for score, candidate in trials if candidate == removed)
         current = [i for i in current if i != removed]
+        checkpoint(removed)
         if len(current) in context.budgets:
             yield len(current), current.copy()
 
