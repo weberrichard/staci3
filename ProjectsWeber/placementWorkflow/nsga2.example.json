@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "input": "/external/private/network.inp",
+  "evaluator": "/external/build/valveEvaluator",
+  "candidate_policy": "junction_ends",
+  "budgets": ["N-2", "N-1", "N"],
+  "seeds": [11, 23],
+  "physics": {"desired_pressure": 10.0, "min_pressure": 0.0, "pd_exponent": 2.5},
+  "max_objective_evaluations": 24,
+  "evaluation_timeout_s": 60,
+  "title": "NSGA-II short integration test — not a converged optimization",
+  "methods": [
+    {"id": "nsga2", "strategy": "nsga2", "population_size": 8, "generations": 3}
+  ]
+}

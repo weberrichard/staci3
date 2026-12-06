@@ -11,6 +11,7 @@ import unittest
 from types import SimpleNamespace
 from methods import canonical, n_minus_one, external_placements
 from workflow import external_output, Evaluator, EvaluationFailed, digest
+from valve_cost import total_cost, unit_cost
 
 HERE = Path(__file__).resolve().parent
 EVALUATOR = os.environ.get("PLACEMENT_EVALUATOR")
@@ -104,7 +105,13 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(len(catalog["candidates"]), 4)
         empty = self.cpp("evaluate", "empty.json", [])
         self.assertEqual(empty["actual_valves"], 0)
+        self.assertEqual(empty["valve_diameters_mm"], [])
         self.assertAlmostEqual(empty["gamma"], 1.)
+        pair = self.cpp("evaluate", "pair.json", [0, 1])
+        self.assertEqual(len(pair["valve_diameters_mm"]), 2)
+        for diameter in pair["valve_diameters_mm"]:
+            self.assertAlmostEqual(diameter, 200., places=10)
+        self.assertAlmostEqual(total_cost(pair["valve_diameters_mm"])[0], 2*unit_cost(200.))
         failed = self.cpp("evaluate", "duplicate.json", [0,0], expect=False)
         self.assertEqual(failed["status"], "failed")
         self.assertNotIn("gamma", failed)
@@ -127,6 +134,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(first["rows"], 22)
         self.assertTrue(first["figure_valid"])
         self.assertTrue((output/"vulnerability_vs_valves.png").stat().st_size > 1000)
+        self.assertTrue((output/"vulnerability_vs_cost.png").stat().st_size > 1000)
         summary = (output/"summary.csv").read_text()
         with (output/"results.csv").open() as source:
             rows = list(csv.DictReader(source))
@@ -159,6 +167,26 @@ class IntegrationTests(unittest.TestCase):
     def test_cpp_refuses_git_outputs(self):
         repository = self.root/"repo"; repository.mkdir(); (repository/".git").mkdir()
         self.assertIsNone(self.cpp("describe", "repo/private.json", expect=False))
+
+    def test_nsga2_cpp_pipeline_replays_without_new_hydraulic_calls(self):
+        config = {"schema_version": 1, "input": str(self.input), "evaluator": EVALUATOR,
+                  "budgets": [0, 2, 4], "seeds": [11], "max_objective_evaluations": 24,
+                  "methods": [{"id": "nsga2", "strategy": "nsga2", "population_size": 8, "generations": 3}]}
+        path = self.root/"nsga-config.json"; path.write_text(json.dumps(config))
+        output = self.root/"nsga-run"
+        command = [sys.executable, str(HERE/"workflow.py"), "run", "--config", str(path), "--output", str(output)]
+        first = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        summary = (output/"summary.csv").read_text()
+        with (output/"results.csv").open() as source:
+            rows = [r for r in csv.DictReader(source) if r["method"] == "nsga2"]
+        self.assertEqual([int(r["n_valves"]) for r in rows], [0, 2, 4])
+        for row in rows:
+            self.assertAlmostEqual(float(row["valve_cost_eur"]), int(row["n_valves"])*unit_cost(200.))
+        second = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(summary, (output/"summary.csv").read_text())
+        self.assertEqual(json.loads((output/"run_status.json").read_text())["counts"]["executed"], 0)
 
     def test_existing_closed_valve_is_not_silently_removed(self):
         path=self.root/"closed.inp"

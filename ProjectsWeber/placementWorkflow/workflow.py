@@ -18,10 +18,16 @@ import time
 from types import SimpleNamespace
 from collections import defaultdict
 from methods import STRATEGIES, OBJECTIVES, canonical, n_rule, n_minus_one
+from nsga2 import DEFAULTS as NSGA2_OPTIONS, settings as nsga2_settings
+from valve_cost import MODEL as COST_MODEL, total_cost, unit_cost
 
 
 def digest(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    hasher = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            hasher.update(block)
+    return hasher.hexdigest()
 
 
 def json_hash(value):
@@ -117,6 +123,10 @@ class Evaluator:
             raise EvaluationFailed(f"Nonfinite/missing metric: {result}")
         if not original and data["actual_valves"] != len(positions):
             raise EvaluationFailed("Actual installed valve count mismatch")
+        diameters = data.get("valve_diameters_mm")
+        if not isinstance(diameters, list) or len(diameters) != data["actual_valves"]:
+            raise EvaluationFailed("Missing/mismatched valve diameters for equipment cost")
+        data["valve_cost_eur"], data["cost_extrapolated_valves"] = total_cost(diameters)
         return data, layout_hash, hit
 
 
@@ -151,7 +161,8 @@ def validate(raw):
         raise ValueError("Seeds must be unique nonnegative integers")
     ids = set()
     for method in config["methods"]:
-        if set(method) - {"id", "strategy", "objective", "placements"}:
+        extra = set(NSGA2_OPTIONS) if method.get("strategy") == "nsga2" else set()
+        if set(method) - ({"id", "strategy", "objective", "placements"} | extra):
             raise ValueError("Unknown method field")
         name, strategy = method["id"], method["strategy"]
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", name) or name in ids or name in ("original", "N", "N_minus_one"):
@@ -161,15 +172,26 @@ def validate(raw):
             raise ValueError("Unknown strategy/objective")
         if strategy == "external":
             method["placements"] = str(Path(method["placements"]).resolve(strict=True))
+        if strategy == "nsga2":
+            nsga2_settings(method, cap=config["max_objective_evaluations"])
     if not config["methods"]:
         raise ValueError("At least one comparison method is required")
     return config
 
 
 def prepare(config, output):
-    source_files = [Path(__file__), Path(__file__).with_name("methods.py")]
+    source_files = [Path(__file__).with_name(name) for name in ("workflow.py", "methods.py", "nsga2.py", "valve_cost.py")]
+    packages = ("matplotlib", "numpy", "pymoo", "scipy", "moocore")
+    versions = {}
+    for package in packages:
+        try: versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError: versions[package] = None
+    if any(m["strategy"] == "nsga2" for m in config["methods"]) and versions["pymoo"] != "0.6.2":
+        raise ValueError("NSGA-II requires the tested pymoo==0.6.2; install requirements.txt")
     identity = {"config": config, "input_sha256": digest(config["input"]),
                 "evaluator_sha256": digest(config["evaluator"]), "python": platform.python_version(),
+                "package_versions": versions,
+                "valve_cost_model": COST_MODEL,
                 "workflow_sources": {p.name: digest(p) for p in source_files},
                 "external_sha256": {m["id"]: digest(m["placements"]) for m in config["methods"] if m["strategy"] == "external"}}
     context_hash = json_hash(identity)
@@ -183,6 +205,8 @@ def prepare(config, output):
     ids = [c["id"] for c in data["candidates"]]
     if ids != list(range(len(ids))):
         raise ValueError("Catalog IDs are not canonical")
+    for candidate in data["candidates"]:
+        unit_cost(candidate["diameter_mm"])
     n = len(n_rule(data)); budgets = []
     for item in config["budgets"]:
         if type(item) is int:
@@ -205,16 +229,15 @@ def prepare(config, output):
             estimates[method["id"]] = 1 + sum(range(min(budgets) + 1, n + 1))
             if estimates[method["id"]] > config["max_objective_evaluations"]:
                 raise ValueError(f"{method['id']} needs {estimates[method['id']]} proposals per seed; increase the explicit cap or narrow the smoke grid")
+        elif method["strategy"] == "nsga2":
+            options = nsga2_settings(method, budgets, len(ids), config["max_objective_evaluations"])
+            estimates[method["id"]] = options["population_size"] * options["generations"]
         else:
             estimates[method["id"]] = 0
     identity.update(context_sha256=context_hash, catalog_sha256=digest(output / "catalog.json"),
                     resolved_budgets=budgets, n_rule_count=n, objective_proposals_per_seed=estimates)
     git = subprocess.run(["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"], capture_output=True, text=True)
     identity["git_revision"] = git.stdout.strip() if git.returncode == 0 else None
-    identity["package_versions"] = {}
-    for package in ("matplotlib", "numpy"):
-        try:identity["package_versions"][package] = importlib.metadata.version(package)
-        except importlib.metadata.PackageNotFoundError:identity["package_versions"][package] = None
     for method in config["methods"]:
         if method["strategy"] == "external":
             for seed in config["seeds"]:
@@ -232,17 +255,21 @@ def summarize(rows, output):
     summary = []
     for (method, kind, count), members in sorted(groups.items()):
         values = [m["gamma"] for m in members]
+        costs = [m["valve_cost_eur"] for m in members]
         summary.append(dict(method=method, kind=kind, n_valves=count, n_samples=len(values),
                             n_unique_layouts=len({m["layout_sha256"] for m in members}),
                             gamma_mean=statistics.mean(values), gamma_min=min(values), gamma_max=max(values),
-                            gamma_std=statistics.stdev(values) if len(values) > 1 else 0.))
+                            gamma_std=statistics.stdev(values) if len(values) > 1 else 0.,
+                            valve_cost_eur_mean=statistics.mean(costs), valve_cost_eur_min=min(costs),
+                            valve_cost_eur_max=max(costs),
+                            cost_extrapolated_valves_max=max(m["cost_extrapolated_valves"] for m in members)))
     for filename, records in (("results.csv", rows), ("summary.csv", summary)):
         with (output / filename).open("w", newline="", encoding="utf-8") as target:
             writer = csv.DictWriter(target, fieldnames=list(records[0])); writer.writeheader(); writer.writerows(records)
     return summary
 
 
-def plot(summary, output, title):
+def plot(summary, output, title, rows=None):
     os.environ["MPLCONFIGDIR"] = str(output / ".matplotlib")
     import matplotlib
     matplotlib.use("Agg")
@@ -266,6 +293,21 @@ def plot(summary, output, title):
     for extension in ("png", "svg"):
         fig.savefig(output / ("vulnerability_vs_valves." + extension), dpi=180)
     plt.close(fig)
+    if rows is not None:
+        fig, axis = plt.subplots(figsize=(8, 5))
+        for method in sorted({r["method"] for r in rows}):
+            members = [r for r in rows if r["method"] == method]
+            axis.scatter([r["valve_cost_eur"] for r in members], [r["gamma"] for r in members],
+                         marker={"original":"*", "N":"s", "N_minus_one":"^"}.get(method, "o"), label=method)
+        axis.set(xlabel="Estimated valve equipment cost [EUR]", ylabel="Length-weighted relative demand shortfall, γ", title=title)
+        axis.grid(alpha=.25); axis.legend()
+        extrapolated = max(r["cost_extrapolated_valves"] for r in rows)
+        fig.text(.5, .005, f"Same selected layouts as count plot; not a cost-optimized Pareto front. Extrapolated valves/layout: 0–{extrapolated}.",
+                 ha="center", fontsize=7)
+        fig.tight_layout(rect=(0, .025, 1, 1))
+        for extension in ("png", "svg"):
+            fig.savefig(output / ("vulnerability_vs_cost." + extension), dpi=180)
+        plt.close(fig)
 
 
 def execute(config, output):
@@ -283,6 +325,7 @@ def execute(config, output):
                         "method": method, "seed": seed, "n_valves": count, "positions": positions})
         rows.append(dict(method=method, kind=kind, seed=seed, n_valves=count, gamma=data["gamma"],
                          gamma_approx=data["gamma_approx"], sigma_gamma=data["sigma_gamma"],
+                         valve_cost_eur=data["valve_cost_eur"], cost_extrapolated_valves=data["cost_extrapolated_valves"],
                          sigma_gamma_approx=data["sigma_gamma_approx"], segments=data["segment_count"],
                          layout_sha256=key, search_id=search_id, final_cache_hit=hit,
                          final_executed_hydraulic_solves=0 if hit else data["hydraulic_solves"]))
@@ -308,6 +351,9 @@ def execute(config, output):
 
             context = SimpleNamespace(catalog=catalog, budgets=manifest["resolved_budgets"],
                                       rng=random.Random(seed), seed=seed, fitness=fitness,
+                                      search_directory=output / "searches" / method["id"] / str(seed),
+                                      max_objective_evaluations=config["max_objective_evaluations"],
+                                      valve_unit_costs=[unit_cost(c["diameter_mm"]) for c in catalog["candidates"]],
                                       catalog_hash=manifest["catalog_sha256"], input_hash=manifest["input_sha256"])
             placements = list(STRATEGIES[method["strategy"]](context, method))
             if sorted(k for k, _ in placements) != manifest["resolved_budgets"]:
@@ -316,6 +362,7 @@ def execute(config, output):
             elapsed = time.perf_counter()-start
             searches[search_id] = dict(method=method["id"], strategy=method["strategy"], seed=seed,
                                        objective=method.get("objective", "gamma"),
+                                       objectives=["gamma", "n_valves"] if method["strategy"]=="nsga2" else [method.get("objective", "gamma")],
                                        workflow_proposals=proposals, generation_wall_s=elapsed,
                                        optimizer_cost_known=method["strategy"]!="external",
                                        optimizer_wall_s=None if method["strategy"]=="external" else elapsed,
@@ -325,7 +372,7 @@ def execute(config, output):
             write_json(output / "searches.json", searches)
     evaluator.verify_context()
     summary = summarize(rows, output)
-    plot(summary, output, config.get("title", "Isolation-valve placement workflow"))
+    plot(summary, output, config.get("title", "Isolation-valve placement workflow"), rows)
     write_json(output / "run_status.json", {"status": "complete", "rows": len(rows), "counts": evaluator.counts,
                                             "context_sha256": manifest["context_sha256"], "figure_valid":True})
     print(json.dumps({"status": "complete", "rows": len(rows), "counts": evaluator.counts,

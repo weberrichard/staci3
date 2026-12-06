@@ -1,11 +1,12 @@
 """Placement generators. Every generator returns exact-cardinality canonical IDs.
 
 Generators never draw the final figure or choose the final evaluation fidelity.
-External optimizers (including legacy modularity/NSGA-II) enter via External.
+Legacy optimizer exports can still enter via External.
 """
 import json
 import math
 from collections import defaultdict
+from nsga2 import nsga2_placements
 
 OBJECTIVES = {"gamma": "full", "sigma_gamma": "full",
               "gamma_approx": "approx", "sigma_gamma_approx": "approx"}
@@ -96,4 +97,4 @@ def external_placements(context, options):
 
 
 STRATEGIES = {"random": random_placements, "greedy_removal": greedy_removal,
-              "external": external_placements}
+              "external": external_placements, "nsga2": nsga2_placements}

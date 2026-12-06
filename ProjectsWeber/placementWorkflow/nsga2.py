@@ -1,0 +1,206 @@
+"""Bounded binary NSGA-II. Physics stays in the common isolated evaluator.
+
+Only the current population/offspring live in RAM. The complete finite archive
+and best-per-count records live in SQLite, never in pymoo's generation history.
+"""
+import json
+import math
+import os
+from pathlib import Path
+import sqlite3
+
+
+DEFAULTS = {"population_size": 24, "generations": 10,
+            "crossover_probability": 0.9, "mutation_probability": None}
+
+
+def settings(options, budgets=None, candidate_count=None, cap=None):
+    values = {key: options.get(key, default) for key, default in DEFAULTS.items()}
+    for key in ("population_size", "generations"):
+        if type(values[key]) is not int or values[key] < (4 if key == "population_size" else 1):
+            raise ValueError(f"NSGA-II {key} must be an integer >= {4 if key == 'population_size' else 1}")
+    for key in ("crossover_probability", "mutation_probability"):
+        value = values[key]
+        if value is None and key == "mutation_probability":
+            continue
+        if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
+            raise ValueError(f"NSGA-II {key} must be between zero and one")
+    if options.get("objective", "gamma") != "gamma":
+        raise ValueError("NSGA-II uses full gamma and actual valve count; surrogates are not interchangeable")
+    population = values["population_size"]
+    if population > 1000:
+        raise ValueError("NSGA-II population_size exceeds the bounded-memory limit of 1000")
+    if budgets is not None:
+        if len(budgets) < 2:
+            raise ValueError("NSGA-II needs at least two distinct valve counts")
+        if population < len(budgets):
+            raise ValueError("NSGA-II population_size must cover every requested valve count")
+    if candidate_count is not None:
+        if not candidate_count or population * candidate_count > 2_000_000:
+            raise ValueError("NSGA-II population x candidate count exceeds the bounded-memory limit")
+    upper = population * values["generations"]
+    if cap is not None and upper > cap:
+        raise ValueError(f"NSGA-II needs at most {upper} proposals per seed; increase the explicit cap or reduce the search")
+    return values
+
+
+class Archive:
+    """Streaming, disk-backed archive with a small SQLite page cache.
+
+Recreated on deterministic replay: the common on-disk physical cache supplies
+previous evaluations. No unpickling of mutable optimizer/solver state is needed.
+"""
+    def __init__(self, path):
+        self.db = sqlite3.connect(path)
+        self.db.execute("PRAGMA cache_size=-2048")
+        self.db.execute("PRAGMA temp_store=FILE")
+        self.db.executescript("""
+            DROP TABLE IF EXISTS layouts;
+            DROP TABLE IF EXISTS best;
+            CREATE TABLE layouts (positions TEXT PRIMARY KEY, k INTEGER, gamma REAL, valve_cost_eur REAL);
+            CREATE TABLE best (k INTEGER PRIMARY KEY, gamma REAL, positions TEXT, valve_cost_eur REAL);
+        """)
+        self.db.commit()
+
+    def add(self, positions, gamma, cost=0.):
+        if not math.isfinite(gamma):
+            return
+        encoded = json.dumps(positions, separators=(",", ":"))
+        k = len(positions)
+        self.db.execute("INSERT OR IGNORE INTO layouts VALUES (?, ?, ?, ?)", (encoded, k, gamma, cost))
+        self.db.execute("""INSERT INTO best VALUES (?, ?, ?, ?) ON CONFLICT(k) DO UPDATE
+            SET gamma=excluded.gamma, positions=excluded.positions, valve_cost_eur=excluded.valve_cost_eur
+            WHERE excluded.gamma < best.gamma
+               OR (excluded.gamma = best.gamma AND excluded.positions < best.positions)""", (k, gamma, encoded, cost))
+
+    def finish_generation(self):
+        self.db.commit()
+
+    def selected(self, budgets):
+        for k in budgets:
+            row = self.db.execute("SELECT positions FROM best WHERE k=?", (k,)).fetchone()
+            if row is None:
+                raise RuntimeError(f"NSGA-II has no successful full hydraulic evaluation for K={k}")
+            yield k, json.loads(row[0])
+
+    def export_front(self, path):
+        # A two-objective front needs only the best gamma per K. With K rising,
+        # strict improvement of gamma is equivalent to nondomination.
+        with Path(path).open("w", encoding="utf-8") as target:
+            best_gamma = math.inf
+            for k, gamma, positions, cost in self.db.execute("SELECT k,gamma,positions,valve_cost_eur FROM best ORDER BY k"):
+                if gamma < best_gamma:
+                    target.write(json.dumps({"n_valves": k, "gamma": gamma, "valve_cost_eur": cost,
+                                             "positions": json.loads(positions)}) + "\n")
+                    best_gamma = gamma
+
+    def close(self):
+        self.db.close()
+
+
+def nsga2_placements(context, options):
+    # Lazy imports leave older methods usable without the optional optimizer.
+    import numpy as np
+    from pymoo.algorithms.moo.nsga2 import NSGA2
+    from pymoo.core.callback import Callback
+    from pymoo.core.duplicate import DuplicateElimination
+    from pymoo.core.problem import Problem
+    from pymoo.core.repair import Repair
+    from pymoo.core.sampling import Sampling
+    from pymoo.operators.crossover.pntx import TwoPointCrossover
+    from pymoo.operators.mutation.bitflip import BitflipMutation
+    from pymoo.optimize import minimize
+
+    budgets = context.budgets
+    size = len(context.catalog["candidates"])
+    values = settings(options, budgets, size, context.max_objective_evaluations)
+    directory = Path(context.search_directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    archive = Archive(directory / "archive.sqlite3")
+    fallback_rng = np.random.default_rng(context.seed)
+
+    class CountSampling(Sampling):
+        def _do(self, problem, n_samples, random_state=None, **kwargs):
+            rng = random_state if random_state is not None else fallback_rng
+            population = np.zeros((n_samples, size), dtype=bool)
+            for i, row in enumerate(population):
+                # Guarantee that even a one-generation smoke covers every K.
+                k = budgets[i] if i < len(budgets) else int(rng.choice(budgets))
+                row[rng.choice(size, size=k, replace=False)] = True
+            return population
+
+    class CountRepair(Repair):
+        def _do(self, problem, X, random_state=None, **kwargs):
+            rng = random_state if random_state is not None else fallback_rng
+            X = np.asarray(X, dtype=bool).copy()
+            for row in X:
+                count = int(row.sum())
+                distance = min(abs(k - count) for k in budgets)
+                choices = [k for k in budgets if abs(k - count) == distance]
+                target = int(rng.choice(choices))
+                if target < count:
+                    row[rng.choice(np.flatnonzero(row), size=count-target, replace=False)] = False
+                elif target > count:
+                    row[rng.choice(np.flatnonzero(~row), size=target-count, replace=False)] = True
+            return X
+
+    class BinaryDuplicates(DuplicateElimination):
+        # pymoo's default distance-based elimination allocates quadratic distance
+        # matrices. Packed bit keys need only linear space in the current batch.
+        def _do(self, pop, other, is_duplicate):
+            seen = set()
+            if other is not None:
+                seen.update(np.packbits(ind.X).tobytes() for ind in other)
+            for i, ind in enumerate(pop):
+                key = np.packbits(ind.X).tobytes()
+                if key in seen:
+                    is_duplicate[i] = True
+                seen.add(key)
+            return is_duplicate
+
+    class PlacementProblem(Problem):
+        def __init__(self):
+            super().__init__(n_var=size, n_obj=2, n_ieq_constr=1, xl=0, xu=1, vtype=bool)
+
+        def _evaluate(self, X, out, **kwargs):
+            scores = np.empty((len(X), 2), dtype=float)
+            failed = np.zeros((len(X), 1))
+            for i, row in enumerate(X):
+                positions = np.flatnonzero(row).tolist()
+                gamma = context.fitness(positions, "gamma")
+                # Failed solves are infeasible, never a zero/better gamma. Finite
+                # penalties also keep crowding-distance arithmetic well defined.
+                failed[i, 0] = 0. if math.isfinite(gamma) else 1.
+                scores[i] = (gamma if math.isfinite(gamma) else 2., len(positions))
+                archive.add(positions, gamma, math.fsum(context.valve_unit_costs[i] for i in positions))
+            out["F"], out["G"] = scores, failed
+
+    class Progress(Callback):
+        def notify(self, algorithm):
+            archive.finish_generation()
+            rss = None
+            if Path("/proc/self/statm").exists():
+                rss = int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+            with (directory / "progress.jsonl").open("a", encoding="utf-8") as target:
+                target.write(json.dumps({"generation": algorithm.n_gen,
+                                         "evaluations": algorithm.evaluator.n_eval,
+                                         "rss_bytes": rss, "history_snapshots": len(algorithm.history),
+                                         "population_size": len(algorithm.pop)}) + "\n")
+
+    try:
+        (directory / "progress.jsonl").write_text("", encoding="utf-8")
+        mutation = values["mutation_probability"]
+        algorithm = NSGA2(pop_size=values["population_size"], sampling=CountSampling(),
+                          crossover=TwoPointCrossover(prob=values["crossover_probability"]),
+                          mutation=BitflipMutation(prob=1., prob_var=1./size if mutation is None else mutation),
+                          repair=CountRepair(), eliminate_duplicates=BinaryDuplicates())
+        # Disable snapshots and deepcopy: copying the problem would also copy its
+        # live evaluator/archive. Current populations have bounded size.
+        minimize(PlacementProblem(), algorithm, ("n_gen", values["generations"]),
+                 seed=context.seed, callback=Progress(), save_history=False,
+                 copy_algorithm=False, copy_termination=False, verbose=False)
+        archive.finish_generation()
+        archive.export_front(directory / "pareto_front.jsonl")
+        yield from archive.selected(budgets)
+    finally:
+        archive.close()

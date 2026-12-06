@@ -123,6 +123,7 @@ int main(int argc,char** argv) {
         auto c=candidates[id];if(id)out<<',';
         out<<"{\"id\":"<<id<<",\"pipe\":"<<jsonQuote(s.edges[c.pipe]->name)<<",\"end\":"<<jsonQuote(c.start?"start":"end")
            <<",\"node\":"<<jsonQuote(s.designNode(c.node))<<",\"hydraulic_node\":"<<jsonQuote(s.nodes[c.node]->name)
+           <<",\"diameter_mm\":"<<1000.*std::sqrt(4.*s.edges[c.pipe]->referenceCrossSection/M_PI)
            <<",\"junction\":"<<(c.junction?"true":"false")<<'}';
       }
       out<<"],\"pipes\":[";
@@ -174,7 +175,13 @@ int main(int argc,char** argv) {
     out<<"{\"schema_version\":1,\"status\":\"ok\",\"fidelity\":"<<jsonQuote(fidelity)<<",\"actual_valves\":"<<s.valveISOIndex.size()
        <<",\"segment_count\":"<<s.numberSegment<<",\"hydraulic_node_count\":"<<s.numberNodes
        <<",\"total_demand\":"<<std::accumulate(s.nodes.begin(),s.nodes.end(),0.,[](double total,Node* n){return total+n->demand;})
-       <<",\"gamma_approx\":"<<approximation<<",\"sigma_gamma_approx\":"<<sigmaApprox;
+       <<",\"valve_diameters_mm\":[";
+    for(size_t j=0;j<s.valveISOIndex.size();++j) {
+      double diameter=1000.*std::sqrt(4.*s.edges[s.valveISOIndex[j]]->referenceCrossSection/M_PI);
+      if(!std::isfinite(diameter) || diameter<=0.)throw std::runtime_error("Invalid ISO valve diameter for cost calculation");
+      if(j)out<<',';out<<diameter;
+    }
+    out<<"],\"gamma_approx\":"<<approximation<<",\"sigma_gamma_approx\":"<<sigmaApprox;
     if(fidelity=="full")out<<",\"gamma\":"<<gamma<<",\"sigma_gamma\":"<<sigma<<",\"nominal_shortfall\":"<<nominal;
     else out<<",\"gamma\":null,\"sigma_gamma\":null,\"nominal_shortfall\":null";
     out<<",\"elapsed_s\":"<<std::chrono::duration<double>(Clock::now()-start).count()<<",\"hydraulic_solves\":"<<s.timings.solves
