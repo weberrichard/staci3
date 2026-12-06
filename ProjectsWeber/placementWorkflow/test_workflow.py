@@ -84,9 +84,11 @@ class IntegrationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name); self.input = self.root/"synthetic.inp"; self.input.write_text(BRANCH)
 
-    def cpp(self, action, filename, positions=None, input_path=None, expect=True):
+    def cpp(self, action, filename, positions=None, input_path=None, expect=True, policy=None):
         output = self.root/filename
         command = [EVALUATOR, "--action", action, "--input", str(input_path or self.input), "--output", str(output)]
+        if policy is not None:
+            command += ["--policy", policy]
         if positions is not None:
             selection = self.root/(filename+".ids"); selection.write_text("".join(f"{i}\n" for i in positions))
             command += ["--selection", str(selection)]
@@ -127,6 +129,18 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(original["total_demand"], normalized["total_demand"])
         self.assertGreater(original["nominal_shortfall"], .05)
         self.assertAlmostEqual(original["nominal_shortfall"], normalized["nominal_shortfall"], places=10)
+
+    def test_every_small_all_pipe_end_layout_has_finite_hydraulics(self):
+        catalog=self.cpp("describe","all-ends-catalog.json",policy="all_pipe_ends")
+        self.assertEqual(len(catalog["candidates"]),8)
+        # Exhaust all 256 subsets, including both ends of a single pipe,
+        # source-adjacent valves, and zero-length connector-only segments.
+        for mask in range(256):
+            positions=[i for i in range(8) if mask & (1<<i)]
+            data=self.cpp("evaluate",f"layout-{mask}.json",positions,policy="all_pipe_ends")
+            self.assertEqual(data["actual_valves"],len(positions))
+            self.assertGreaterEqual(data["gamma"],-1e-8)
+            self.assertLessEqual(data["gamma"],1.+1e-8)
 
     def test_complete_reproducible_workflow_and_external_adapter(self):
         output = self.root/"smoke"
