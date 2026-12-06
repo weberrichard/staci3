@@ -247,6 +247,12 @@ def prepare(config, output):
                     resolved_budgets=budgets, n_rule_count=n, objective_proposals_per_seed=estimates)
     git = subprocess.run(["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"], capture_output=True, text=True)
     identity["git_revision"] = git.stdout.strip() if git.returncode == 0 else None
+    revision_file=Path(__file__).with_name("SOURCE_REVISION")
+    if identity["git_revision"] is None and revision_file.exists():
+        revision=revision_file.read_text().strip()
+        if not re.fullmatch(r"[0-9a-f]{40}",revision):
+            raise ValueError("Invalid frozen source revision")
+        identity["git_revision"]=revision
     for method in config["methods"]:
         if method["strategy"] == "external" or (method["strategy"] == "nsga2" and "placements" in method):
             for seed in config["seeds"]:

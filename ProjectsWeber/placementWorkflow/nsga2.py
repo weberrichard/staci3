@@ -9,12 +9,17 @@ import os
 from pathlib import Path
 import sqlite3
 import time
+from collections import deque
 
 
 DEFAULTS = {"population_size": 24, "generations": 10,
             "crossover_probability": 0.9, "mutation_probability": None,
             "investment_objective": "n_valves", "max_time_s": None,
-            "relocation_probability": 0.0}
+            "relocation_probability": 0.0, "convergence": None}
+
+CONVERGENCE_DEFAULTS = {"window_generations": 50, "min_generations": 200,
+                        "change_atol": 1e-5, "change_rtol": 1e-3,
+                        "monotonic_atol": 1e-5, "monotonic_rtol": 5e-3}
 
 
 def settings(options, budgets=None, candidate_count=None, cap=None):
@@ -35,6 +40,23 @@ def settings(options, budgets=None, candidate_count=None, cap=None):
     if values["max_time_s"] is not None and (type(values["max_time_s"]) not in (int, float)
             or not math.isfinite(values["max_time_s"]) or values["max_time_s"] <= 0):
         raise ValueError("NSGA-II max_time_s must be finite and positive")
+    convergence=values["convergence"]
+    if convergence is not None:
+        if not isinstance(convergence,dict) or set(convergence)-set(CONVERGENCE_DEFAULTS):
+            raise ValueError("Unknown convergence settings")
+        convergence={**CONVERGENCE_DEFAULTS,**convergence}
+        for key in ("window_generations","min_generations"):
+            if type(convergence[key]) is not int or convergence[key]<1:
+                raise ValueError(f"convergence {key} must be a positive integer")
+        if convergence["window_generations"]>1000:
+            raise ValueError("Convergence history is bounded to 1000 generations")
+        for key in ("change_atol","change_rtol","monotonic_atol","monotonic_rtol"):
+            value=convergence[key]
+            if type(value) not in (int,float) or not math.isfinite(value) or value<0:
+                raise ValueError(f"convergence {key} must be finite and nonnegative")
+        if budgets is not None and budgets!=list(range(min(budgets),max(budgets)+1)):
+            raise ValueError("Count convergence requires every integer count in the configured range")
+        values["convergence"]=convergence
     population = values["population_size"]
     if population > 1000:
         raise ValueError("NSGA-II population_size exceeds the bounded-memory limit of 1000")
@@ -50,6 +72,41 @@ def settings(options, budgets=None, candidate_count=None, cap=None):
     if cap is not None and upper > cap:
         raise ValueError(f"NSGA-II needs at most {upper} proposals per seed; increase the explicit cap or reduce the search")
     return values
+
+
+class CountConvergence:
+    """Bounded history of actual archive minima; never smooths the count curve."""
+    def __init__(self,budgets,options):
+        self.budgets=list(budgets)
+        self.options=options
+        self.history=deque(maxlen=options["window_generations"]+1)
+
+    def update(self,generation,scores):
+        values=[scores.get(k) for k in self.budgets]
+        covered=all(v is not None and math.isfinite(v) for v in values)
+        if not covered:
+            self.history.clear()
+            return dict(complete_count_coverage=False,stable=False,monotonic=False,converged=False)
+        self.history.append(tuple(values))
+        options=self.options
+        jumps=[max(0.,b-a) for a,b in zip(values,values[1:])]
+        bad=[self.budgets[i+1] for i,(a,b) in enumerate(zip(values,values[1:]))
+             if b-a>options["monotonic_atol"]+options["monotonic_rtol"]*max(abs(a),abs(b))]
+        full=len(self.history)==self.history.maxlen
+        ratios=[]; changes=[]
+        if full:
+            for old,new in zip(self.history[0],values):
+                delta=abs(old-new)
+                tolerance=options["change_atol"]+options["change_rtol"]*max(abs(old),abs(new))
+                changes.append(delta)
+                ratios.append(delta/tolerance if tolerance else (0. if delta==0 else None))
+        stable=full and all(r is not None and r<=1. for r in ratios)
+        return dict(complete_count_coverage=True,stable=stable,monotonic=not bad,
+                    converged=stable and not bad and generation>=options["min_generations"],
+                    history_generations=len(self.history),window_generations=options["window_generations"],
+                    max_count_gamma_change=max(changes,default=None),
+                    max_change_tolerance_ratio=(max(ratios) if ratios and None not in ratios else None),
+                    max_upward_gamma_step=max(jumps,default=0.),nonmonotonic_counts=bad)
 
 
 class Archive:
@@ -177,8 +234,9 @@ def nsga2_placements(context, options):
     reason = "generation_limit"
     fitness_calls = 0
 
-    class SearchTimeLimit(Exception):
-        pass
+    monitor=CountConvergence(budgets,values["convergence"]) if values["convergence"] is not None else None
+    last_diagnostics=None
+    completed_generations=0
 
     class CountSampling(Sampling):
         def _do(self, problem, n_samples, random_state=None, **kwargs):
@@ -247,8 +305,6 @@ def nsga2_placements(context, options):
             failed = np.zeros((len(X), 1))
             workers = getattr(context, "evaluation_workers", 1)
             for start in range(0, len(X), workers):
-                if values["max_time_s"] is not None and time.monotonic()-started >= values["max_time_s"]:
-                    raise SearchTimeLimit()
                 layouts = [np.flatnonzero(row).tolist() for row in X[start:start+workers]]
                 gammas = (context.fitness_many(layouts, "gamma") if hasattr(context, "fitness_many")
                           else [context.fitness(p, "gamma") for p in layouts])
@@ -265,7 +321,21 @@ def nsga2_placements(context, options):
 
     class Progress(Callback):
         def notify(self, algorithm):
+            nonlocal reason,last_diagnostics,completed_generations
             archive.finish_generation()
+            completed_generations=algorithm.n_gen
+            elapsed=time.monotonic()-started
+            if monitor is not None:
+                scores=dict(archive.db.execute("SELECT k,gamma FROM best"))
+                last_diagnostics=monitor.update(algorithm.n_gen,scores)
+            timed_out=values["max_time_s"] is not None and elapsed>=values["max_time_s"]
+            converged=last_diagnostics is not None and last_diagnostics["converged"]
+            if timed_out or converged:
+                reason="time_limit" if timed_out else "count_convergence"
+                # Callback follows pymoo's termination update. Update again now,
+                # otherwise force_termination alone would allow an extra generation.
+                algorithm.termination.terminate()
+                algorithm.termination.update(algorithm)
             rss = None
             if Path("/proc/self/statm").exists():
                 rss = int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
@@ -275,6 +345,8 @@ def nsga2_placements(context, options):
                                          "rss_bytes": rss, "history_snapshots": len(algorithm.history),
                                          "population_size": len(algorithm.pop),
                                          "investment_objective": investment,
+                                         "elapsed_s":elapsed,
+                                         "count_convergence":last_diagnostics,
                                          "normalized_hypervolume": archive.hypervolume(investment, scale)}) + "\n")
 
     try:
@@ -286,24 +358,25 @@ def nsga2_placements(context, options):
                           repair=CountRepair(), eliminate_duplicates=BinaryDuplicates())
         # Disable snapshots and deepcopy: copying the problem would also copy its
         # live evaluator/archive. Current populations have bounded size.
-        try:
-            minimize(PlacementProblem(), algorithm, ("n_gen", values["generations"]),
-                     seed=context.seed, callback=Progress(), save_history=False,
-                     copy_algorithm=False, copy_termination=False, verbose=False)
-            if algorithm.n_gen <= values["generations"]:
-                reason = "search_space_exhausted"
-        except SearchTimeLimit:
-            reason = "time_limit"
+        minimize(PlacementProblem(), algorithm, ("n_gen", values["generations"]),
+                 seed=context.seed, callback=Progress(), save_history=False,
+                 copy_algorithm=False, copy_termination=False, verbose=False)
+        if reason=="generation_limit" and completed_generations<values["generations"]:
+            reason = "search_space_exhausted"
         archive.finish_generation()
         archive.export_front(directory / "pareto_front.jsonl", investment)
         (directory / "optimizer_status.json").write_text(json.dumps({
             "investment_objective": investment, "evaluations": fitness_calls,
             "pymoo_completed_generation_evaluations": algorithm.evaluator.n_eval,
-            "generations_completed": algorithm.n_gen - 1,
+            "generations_completed": completed_generations,
             "wall_s": time.monotonic()-started, "history_snapshots": len(algorithm.history),
             "warm_start_count": len(warm), "relocation_probability": values["relocation_probability"],
             "hypervolume_investment_scale": scale,
             "final_normalized_hypervolume": archive.hypervolume(investment, scale),
+            "time_limit_policy":"finish_current_generation",
+            "time_limit_overrun_s":max(0.,time.monotonic()-started-values["max_time_s"]) if values["max_time_s"] is not None else 0.,
+            "convergence_settings":values["convergence"],
+            "count_convergence":last_diagnostics,
             "termination": reason
         }, indent=2), encoding="utf-8")
         yield from archive.selected(budgets)

@@ -78,7 +78,7 @@ Copy `nsga2.example.json` outside Git and set the input/evaluator paths. Run it 
 
 Each bit represents one canonical candidate position, so duplicate valves cannot be encoded. Count-stratified sampling includes every requested K initially. Two-point crossover, per-bit mutation (default probability `1 / candidate_count`), and a repair operator keep offspring on the configured exact-count grid. This is genuine two-objective NSGA-II across multiple K values, not a population-wide repeated score or a fixed-K optimization with a constant second objective. Gaps in the configured grid are excluded search counts, not interpolated solutions. At least two distinct counts are required. For detailed resolution use every integer from zero through N; that remains a junction-end candidate universe unless `all_pipe_ends` is explicitly selected.
 
-Options are `population_size` (default 24), `generations` (10, including the initial generation), `crossover_probability` (0.9), `mutation_probability` (null means `1/M`; otherwise a per-bit probability), `relocation_probability` (0 by default), `investment_objective` (`n_valves` by default, or `valve_cost_eur`), and optional `max_time_s`. A relocation switches one selected and one unselected bit, efficiently exploring same-K layouts in a large, sparse candidate universe; ordinary bit mutation and crossover still explore different counts. The short example explicitly optimizes cost. The cap must cover `population_size * generations`. Population size must be at least four and at least the number of requested counts. Initial duplicate elimination may shrink a population, and a finite exhausted universe can terminate early; actual proposal counts are recorded. The search time limit is checked before each fitness call; an active isolated worker remains bounded by the evaluation timeout. Successful archive entries are finalized on timeout, and missing requested initial counts still fail explicitly.
+Options are `population_size` (default 24), `generations` (10, including the initial generation), `crossover_probability` (0.9), `mutation_probability` (null means `1/M`; otherwise a per-bit probability), `relocation_probability` (0 by default), `investment_objective` (`n_valves` by default, or `valve_cost_eur`), and optional `max_time_s`. A relocation switches one selected and one unselected bit, efficiently exploring same-K layouts in a large, sparse candidate universe; ordinary bit mutation and crossover still explore different counts. The short example explicitly optimizes cost. The cap must cover `population_size * generations`. Population size must be at least four and at least the number of requested counts. Initial duplicate elimination may shrink a population, and a finite exhausted universe can terminate early; actual proposal counts are recorded. The search time limit is checked after each completed generation. Once the time expires, the active generation is finished and no next generation starts; wall time may therefore exceed the limit by the unfinished part of one generation plus final export. An individual hydraulic call remains bounded by its evaluation timeout. Missing successful requested counts still fail explicitly.
 
 Each individual is evaluated separately with the common **full** hydraulic gamma. Failed hydraulics are infeasible with a finite penalty and never enter the successful archive. A missing successful requested K fails the run. The complete finite archive is disk-backed SQLite; the final count curve selects the best gamma among all evaluated layouts for each K, including layouts no longer in the surviving population. With `investment_objective=valve_cost_eur`, the optimizer receives the actual summed equipment cost as its second objective. The exact cost/gamma front is streamed from **all** archived layouts, not just the best gamma at each count: two layouts with the same K can both be nondominated because their diameters/costs differ. `pareto_front.jsonl` uses the declared investment objective; `optimizer_status.json` records actual generations, evaluations and termination reason. Generation progress includes exact archive hypervolume normalized by the maximum feasible investment under the declared count grid (the sum of the most expensive `max(K)` candidates), against fixed reference (1.05, 1.05). For an unrestricted count grid this equals full-candidate investment. This is a convergence diagnostic, not proof of a global optimum; compare hypervolumes only with the same scale/candidate universe.
 
@@ -86,7 +86,7 @@ Optional NSGA-II `placements` uses the same hashed input/catalog/seed/count JSON
 
 Memory is independent of generation count: `save_history=False`, no optimizer deepcopy, no retained generation snapshots, bounded current populations, packed-bit duplicate keys instead of pairwise distance matrices, and a 2 MiB SQLite page cache. Population is capped at 1000 and population times candidate count at 2,000,000 bits. These are allocation guards, not a universal bound on total RSS. Each hydraulic call runs in a separate process with a timeout, redirected logs, and no captured stdout accumulation; process exit releases its solver memory. File hashing streams 1 MiB blocks. Generation progress records RSS on Linux, population size, and history length. The cache/archive grows **on disk**, so provision disk space and an explicit evaluation cap for a long campaign.
 
-Resume is deterministic replay using the physical disk cache, not unpickling or keeping the entire optimizer history in memory. The per-search SQLite archive and progress file are rebuilt; identical completed evaluations do not launch new hydraulic processes. One coordinator holds the run lock. `evaluation_workers` defaults to 1 and can be set to 2–8: only independent, isolated C++ subprocesses run concurrently. The coordinator canonicalizes/deduplicates each batch before submission, joins it before starting another, and protects cache accounting/trace writes with a lock. RNG use and SQLite archive writes remain on the coordinator thread. No mutable solver object is shared. Greedy removal evaluates the independent single-removal alternatives in a batch; NSGA-II uses chunks no larger than the worker count, so its time limit cannot leave a population-sized queue of new subprocesses. Existing calls still have their configured evaluation timeout. Worker pools close at every joined batch, retaining no growing future/task list. Set native BLAS/OpenMP thread counts to one when benchmarking multiple workers.
+Resume is deterministic replay using the physical disk cache, not unpickling or keeping the entire optimizer history in memory. The per-search SQLite archive and progress file are rebuilt; identical completed evaluations do not launch new hydraulic processes. One coordinator holds the run lock. `evaluation_workers` defaults to 1 and can be set to 2–8: only independent, isolated C++ subprocesses run concurrently. The coordinator canonicalizes/deduplicates each batch before submission, joins it before starting another, and protects cache accounting/trace writes with a lock. RNG use and SQLite archive writes remain on the coordinator thread. No mutable solver object is shared. Greedy removal evaluates the independent single-removal alternatives in a batch; NSGA-II uses chunks no larger than the worker count. Its soft time limit finishes the active generation, with only one bounded chunk of native subprocesses active at a time. Existing calls still have their configured evaluation timeout. Worker pools close at every joined batch, retaining no growing future/task list. Set native BLAS/OpenMP thread counts to one when benchmarking multiple workers.
 
 For a **completed** run, NSGA-II replay instead reads its frozen successful archive and original optimizer status. It does not rerun a wall-clock-limited optimizer against a faster warm cache, which would otherwise silently change the experiment. `first_completion.json` preserves the first run's accounting; replay is explicitly flagged in `searches.json` and preserves original optimizer wall time. An unfinished run still rebuilds/replays its incomplete search through the physical cache. Actual fitness calls, including a final partial generation, are counted separately from pymoo's completed-generation counter. Convergence analysis includes those final archived evaluations. Re-running the physical workflow invalidates any prior post-analysis status until it is validated again.
 
@@ -175,3 +175,101 @@ PLACEMENT_EVALUATOR=/external/build/placement/valveEvaluator \
 Tests generate only small synthetic inputs in temporary external directories. They check exact cardinality, analytical vulnerability on a branch network, complete plot generation, cache-only resume, external adapter agreement, changed-context rejection, duplicate IDs, N−1 grouping, preservation of unequal-elevation consumers, and Git/symlink output exclusion. A sanitizer build can use a separate `BUILD` and `CXX=g++ EXTRA='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'`.
 
 Optimizer tests also check individual-dependent fitness, all exact count outputs, disk archive selection/front, deterministic replay, a saturated tiny universe, failed fitness, cost units/extrapolation, and invalid resource/evaluation caps. The synthetic C++/NSGA-II integration is repeated with zero new hydraulic calls on replay. Before long campaigns, choose the scientific candidate universe, count grid and search budget, then perform repeated convergence studies. Full real-network EPS and multi-failure studies are separate protocols, not part of this steady smoke workflow. Modularity integration remains future work.
+
+
+## Count-based stopping and detached refinement
+
+`max_time_s` is a soft per-seed optimizer deadline: finish the active generation,
+then stop before another generation starts. This includes the initial population
+if its evaluation already exceeds the limit. Per-individual evaluator timeouts
+remain active. The status records the completed-generation count, time overrun
+and `time_limit_policy=finish_current_generation`.
+
+An optional `convergence` object enables a second, independent stopping route:
+
+```json
+{
+  "max_time_s": 21600,
+  "convergence": {
+    "min_generations": 200,
+    "window_generations": 50,
+    "change_atol": 0.00001,
+    "change_rtol": 0.001,
+    "monotonic_atol": 0.00001,
+    "monotonic_rtol": 0.005
+  }
+}
+```
+
+Let `b_g(K)` be the smallest successful, actually evaluated gamma archived at
+count K by completed generation g. All configured counts must have finite scores,
+and the grid must include every integer in its range. Once the minimum generation
+count is reached, count convergence requires BOTH:
+
+- Stability at EVERY K over the last W generations:
+  `abs(b_g(K)-b_(g-W)(K)) <= change_atol + change_rtol*max(abs(b_g(K)),abs(b_(g-W)(K)))`.
+  This is a window test, stronger than a single pair of consecutive generations.
+- Tolerant non-increasing count curve at the current generation:
+  `b_g(K+1)-b_g(K) <= monotonic_atol + monotonic_rtol*max(abs(b_g(K)),abs(b_g(K+1)))`.
+
+Defaults allow about 0.1% change over 50 generations and about 0.5% upward jumps,
+plus an absolute gamma tolerance of 1e-5 in both cases. These are configurable
+engineering criteria, not a proof of global optimality. No lower envelope,
+interpolated layout or artificial gamma is introduced. History retains only
+W+1 vectors of scalar count minima (W<=1000), not optimizer/solver snapshots.
+Generation progress and optimizer status include stability, the maximum upward
+jump and counts that fail the monotonicity check. Exit reasons distinguish
+`count_convergence`, `time_limit`, `generation_limit` and `search_space_exhausted`.
+A completed job means its computations finished; inspect the per-seed reasons
+before calling its optimizer converged. Hypervolume remains a diagnostic only.
+
+`campaign.py launch` detaches a sequential campaign with its own Linux session and
+closed standard input, so it survives SSH/terminal closure. For example:
+
+```sh
+python campaign.py launch --baseline /private/network6-baseline \
+  --baseline /private/network50-baseline \
+  --accepted-baseline /private/network4-baseline \
+  --accepted-baseline /private/network36-baseline \
+  --output /private/new-campaign --seeds 11 23 37 \
+  --max-hours-per-seed 6 --workers 8
+python campaign.py status --output /private/new-campaign
+python campaign.py stop --output /private/new-campaign
+```
+
+The time allowance is PER SEED: two networks times three seeds times six hours
+means at most roughly 36 optimizer hours, plus completion of active generations,
+preparation and postprocessing. Networks run sequentially. The 100000-generation
+cap is an additional safety bound. Status and logs are under the campaign root.
+Manual `stop` is immediate and may interrupt a generation; it checks process-group
+identity before signalling. It is separate from the soft optimizer deadline.
+
+Accepted baselines are only read for final comparison, never rerun or relabelled
+inside their original analysis. Each new network starts from the best evaluated
+per-K gamma among its validated baseline NSGA-II and greedy designs. Earlier
+search effort is additional. The earlier greedy seed's complete path is imported
+as a FROZEN reference for all new NSGA seeds, not recomputed and not counted as
+independent repeated greedy searches. Cache reuse requires identical input,
+evaluator binary, physical catalog and physics, verifies source layout hashes,
+and only reuses successful full native results. New config/source hashes still
+receive their own cache namespace. Real artifacts remain outside Git.
+
+The launch freezes the public Python sources into the private campaign directory;
+updates to dev do not change a running campaign. A revision receipt and source
+hashes accompany the snapshot. It writes validated per-network PNG/SVG plots and
+an aggregate `report.txt`, then linear/log-y/log-log comparison panels including
+the accepted baselines. Its status exposes only a whitelist of plot/text artifacts
+for laptop collection; no topology, placements, CSV or database is exported.
+
+The owner's laptop wrappers `Start-Nsga2.ps1` and `Collect-Nsga2.ps1` additionally
+start a hidden Windows collector. The server runs while the laptop sleeps; figure
+collection resumes when it is awake and connected. After laptop shutdown, restart
+collection from the saved receipt; this does not launch another server campaign.
+
+Verification also includes `python -m unittest -v test_campaign`: synthetic
+end-to-end detached launch, physical cache reuse, frozen greedy validation, soft
+generation deadlines, source snapshots and aggregate-only artifacts.
+
+Post-analysis streams the generation log, retaining bounded plot samples and an exact
+51-value hypervolume tail. Large per-count diagnostics are not retained for every
+past generation, so reporting does not reload the full optimizer history into RAM.

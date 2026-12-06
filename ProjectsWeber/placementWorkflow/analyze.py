@@ -7,6 +7,7 @@ archives remain in the private run directory. Analysis does not solve hydraulics
 import argparse
 import csv
 from contextlib import closing
+from collections import deque
 import hashlib
 import json
 import math
@@ -24,6 +25,26 @@ def read_csv(path):
 
 def readonly(path):
     return sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)
+
+
+def read_generation_progress(path,limit=5000):
+    """Stream diagnostics, retain bounded plot samples and the exact 50-gen tail."""
+    samples=[]; tail=deque(maxlen=51); count=0; peak=0; previous=-math.inf; last=None
+    keys=('generation','evaluations','rss_bytes','population_size','normalized_hypervolume')
+    with path.open() as source:
+        for line in source:
+            row=json.loads(line)
+            if row['history_snapshots']!=0: raise ValueError('Unexpected retained optimizer generation history')
+            volume=row['normalized_hypervolume']
+            if volume<previous-1e-12: raise ValueError('Archive hypervolume decreased')
+            previous=volume; count+=1; peak=max(peak,row['rss_bytes'] or 0)
+            tail.append(volume)
+            last={key:row[key] for key in keys}
+            samples.append(last)
+            if len(samples)>2*limit: samples=samples[::2]
+    if last is None: raise ValueError('No completed NSGA-II generation')
+    if samples[-1]['generation']!=last['generation']: samples.append(last)
+    return samples,dict(generations=count,tail=list(tail),peak_rss=peak)
 
 
 def validate_greedy(run, manifest, rows):
@@ -64,6 +85,7 @@ def analyze(run):
     summary = read_csv(run/"summary.csv")
     searches=json.loads((run/"searches.json").read_text())
     progress, optimizer_status, archive_counts, final_volumes = {}, {}, {}, {}
+    progress_details={}
     full_cost = math.fsum(sorted((unit_cost(c["diameter_mm"]) for c in catalog["candidates"]),reverse=True)[:max(manifest["resolved_budgets"])])
     pool = sqlite3.connect(run/"analysis_pool.sqlite3")
     pool.execute("PRAGMA cache_size=-2048")
@@ -109,12 +131,7 @@ def analyze(run):
                         minimum = db.execute("SELECT MIN(gamma) FROM layouts WHERE k=?", (k,)).fetchone()[0]
                         if float(row["gamma"]) != minimum:
                             raise ValueError("Count summary is not the archive's best gamma for that K")
-            progress[seed] = [json.loads(line) for line in path.with_name("progress.jsonl").read_text().splitlines()]
-            if any(r["history_snapshots"] != 0 for r in progress[seed]):
-                raise ValueError("Unexpected retained optimizer generation history")
-            volumes = [r["normalized_hypervolume"] for r in progress[seed]]
-            if any(b < a-1e-12 for a,b in zip(volumes,volumes[1:])):
-                raise ValueError("Archive hypervolume decreased")
+            progress[seed],progress_details[seed]=read_generation_progress(path.with_name('progress.jsonl'))
         pool.commit()
         if not progress:
             raise ValueError("No native NSGA-II cost optimization archive found")
@@ -156,14 +173,13 @@ def analyze(run):
     greedy_steps = validate_greedy(run, manifest, rows)
     convergence = {}
     for seed, entries in progress.items():
-        volumes = [r["normalized_hypervolume"] for r in entries]
-        tail = max(0,len(volumes)-51)
-        convergence[seed] = dict(generations=len(entries), archive_layouts=archive_counts[seed],
+        volumes = progress_details[seed]['tail']
+        convergence[seed] = dict(generations=progress_details[seed]['generations'], archive_layouts=archive_counts[seed],
                                 final_hypervolume=final_volumes[seed],
                                 last_completed_generation_hypervolume=volumes[-1],
                                 pooled_hypervolume_gap=pooled_hv-final_volumes[seed],
-                                last_50_generation_relative_gain=(final_volumes[seed]-volumes[tail])/max(final_volumes[seed],1e-15),
-                                peak_generation_rss_bytes=max(r["rss_bytes"] or 0 for r in entries),
+                                last_50_generation_relative_gain=(final_volumes[seed]-volumes[0])/max(final_volumes[seed],1e-15),
+                                peak_generation_rss_bytes=progress_details[seed]['peak_rss'],
                                 optimizer_status=optimizer_status[seed])
     comparisons = []
     for k in manifest["resolved_budgets"]:
