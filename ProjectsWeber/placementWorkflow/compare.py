@@ -32,7 +32,7 @@ def compare(runs, output):
     labels = {"nsga2":"NSGA-II cost–vulnerability", "criticality":"Greedy vulnerability",
               "N":"N rule", "N_minus_one":"N−1 rule", "original":"Original network"}
     for metric in ("cost","count"):
-        fig, axes = plt.subplots(nrows,ncols,figsize=(6*ncols,4.2*nrows),squeeze=False)
+        fig, axes = plt.subplots(nrows,ncols,figsize=(8,5.5) if len(runs)==1 else (6*ncols,4.2*nrows),squeeze=False)
         for axis, run in zip(axes.flat,runs):
             state=json.loads((run/"analysis_status.json").read_text())
             if state.get("status")!="complete" or not state.get("report_valid"):
@@ -62,9 +62,10 @@ def compare(runs, output):
                 axis.scatter(x,[float(r["gamma"]) for r in members],color=colors[method],
                              marker={"original":"*","N":"s","N_minus_one":"^"}[method],
                              s=75 if method=="original" else 35,label=labels[method],zorder=5)
-            label=run.name.replace("network","Network ")
+            label=run.name.split('-')[0].replace("network","Network ")
             repeats=len(report["seeds"])
-            axis.set(title=f"{label} — {repeats} seed(s), {report['candidate_positions']} positions",
+            policy="all pipe ends" if report["candidate_policy"]=="all_pipe_ends" else "junction ends"
+            axis.set(title=f"{label} — {repeats} seed(s)\n{report['candidate_positions']} candidate positions ({policy})",
                      xlabel="Valve equipment cost [thousand EUR]" if metric=="cost" else "Number of isolation valves",
                      ylabel="Relative demand shortfall, γ")
             axis.set_xlim(left=0); axis.set_ylim(0,1.05); axis.grid(alpha=.22)

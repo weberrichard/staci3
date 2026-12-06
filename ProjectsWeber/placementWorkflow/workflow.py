@@ -356,7 +356,17 @@ def plot(summary, output, title, rows=None):
 
 
 def execute(config, output):
+    previous_path=output/"run_status.json"
+    previous_status=json.loads(previous_path.read_text()) if previous_path.exists() else {}
+    if previous_status.get("status")=="complete" and not (output/"manifest.json").exists():
+        raise ValueError("Completed run is missing its provenance manifest")
     evaluator, catalog, manifest = prepare(config, output)
+    reuse_completed=previous_status.get("status")=="complete"
+    if reuse_completed and not (output/"first_completion.json").exists():
+        write_json(output/"first_completion.json", {"run_status":previous_status,
+                   "searches":json.loads((output/"searches.json").read_text())})
+    if (output/"analysis_status.json").exists():
+        write_json(output/"analysis_status.json", {"status":"stale", "report_valid":False})
     write_json(output / "run_status.json", {"status":"running", "figure_valid":False})
     rows, searches = [], {}
 
@@ -416,6 +426,7 @@ def execute(config, output):
 
             context = SimpleNamespace(catalog=catalog, budgets=manifest["resolved_budgets"],
                                       rng=random.Random(seed), seed=seed, fitness=fitness,
+                                      reuse_completed_search=reuse_completed,
                                       fitness_many=fitness_many, evaluation_workers=config["evaluation_workers"],
                                       search_directory=output / "searches" / method["id"] / str(seed),
                                       max_objective_evaluations=config["max_objective_evaluations"],
@@ -433,7 +444,8 @@ def execute(config, output):
                                        objectives=["gamma", method.get("investment_objective", "n_valves")] if method["strategy"]=="nsga2" else [method.get("objective", "gamma")],
                                        workflow_proposals=proposals, generation_wall_s=elapsed,
                                        optimizer_cost_known=method["strategy"]!="external",
-                                       optimizer_wall_s=None if method["strategy"]=="external" else elapsed,
+                                       optimizer_wall_s=None if method["strategy"]=="external" else getattr(context,"original_optimizer_wall_s",elapsed),
+                                       replayed_completed_search=getattr(context,"search_replayed",False),
                                        **{k:evaluator.counts[k]-before[k] for k in before})
             for k, positions in placements:
                 record(method["id"], "comparison", seed, canonical(positions, k, len(catalog["candidates"])), search_id)

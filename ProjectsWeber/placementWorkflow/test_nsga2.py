@@ -162,6 +162,10 @@ class OptimizerTests(unittest.TestCase):
             self.assertEqual(len(selected), 7)
             self.assertLess(len(calls), 24)
             self.assertEqual(json.loads((root/"optimizer_status.json").read_text())["termination"], "time_limit")
+            status=json.loads((root/"optimizer_status.json").read_text())
+            self.assertEqual(status["evaluations"],len(calls))
+            last=json.loads((root/"progress.jsonl").read_text().splitlines()[-1])
+            self.assertGreaterEqual(status["final_normalized_hypervolume"],last["normalized_hypervolume"]-1e-12)
 
     def test_warm_layouts_and_relocation_keep_valid_individual_scores(self):
         warm=[(k,list(range(k))) for k in range(7)]

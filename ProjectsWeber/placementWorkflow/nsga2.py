@@ -147,11 +147,35 @@ def nsga2_placements(context, options):
              if investment == "valve_cost_eur" else max(budgets))
     directory = Path(context.search_directory)
     directory.mkdir(parents=True, exist_ok=True)
+    status_path=directory/"optimizer_status.json"
+    if getattr(context,"reuse_completed_search",False) and status_path.exists():
+        status=json.loads(status_path.read_text())
+        if status["investment_objective"] != investment:
+            raise ValueError("Completed optimizer objective changed")
+        db=sqlite3.connect((directory/"archive.sqlite3").resolve().as_uri()+"?mode=ro",uri=True)
+        try:
+            selected=[]
+            for k in budgets:
+                row=db.execute("SELECT gamma,positions FROM best WHERE k=?",(k,)).fetchone()
+                if row is None or not math.isfinite(row[0]):
+                    raise ValueError("Completed optimizer archive is incomplete")
+                positions=json.loads(row[1])
+                if (len(positions)!=k or positions!=sorted(set(positions))
+                        or any(type(i) is not int or not 0<=i<size for i in positions)):
+                    raise ValueError("Completed optimizer archive has invalid candidate IDs")
+                selected.append((k,positions))
+        finally:
+            db.close()
+        context.search_replayed=True
+        context.original_optimizer_wall_s=status["wall_s"]
+        yield from selected
+        return
     archive = Archive(directory / "archive.sqlite3")
     fallback_rng = np.random.default_rng(context.seed)
     warm = dict(getattr(context, "initial_layouts", []))
     started = time.monotonic()
     reason = "generation_limit"
+    fitness_calls = 0
 
     class SearchTimeLimit(Exception):
         pass
@@ -218,6 +242,7 @@ def nsga2_placements(context, options):
             super().__init__(n_var=size, n_obj=2, n_ieq_constr=1, xl=0, xu=1, vtype=bool)
 
         def _evaluate(self, X, out, **kwargs):
+            nonlocal fitness_calls
             scores = np.empty((len(X), 2), dtype=float)
             failed = np.zeros((len(X), 1))
             workers = getattr(context, "evaluation_workers", 1)
@@ -235,6 +260,7 @@ def nsga2_placements(context, options):
                     scores[i] = (gamma if math.isfinite(gamma) else 2.,
                                  cost if investment == "valve_cost_eur" else len(positions))
                     archive.add(positions, gamma, cost)
+                    fitness_calls += 1
             out["F"], out["G"] = scores, failed
 
     class Progress(Callback):
@@ -271,11 +297,13 @@ def nsga2_placements(context, options):
         archive.finish_generation()
         archive.export_front(directory / "pareto_front.jsonl", investment)
         (directory / "optimizer_status.json").write_text(json.dumps({
-            "investment_objective": investment, "evaluations": algorithm.evaluator.n_eval,
+            "investment_objective": investment, "evaluations": fitness_calls,
+            "pymoo_completed_generation_evaluations": algorithm.evaluator.n_eval,
             "generations_completed": algorithm.n_gen - 1,
             "wall_s": time.monotonic()-started, "history_snapshots": len(algorithm.history),
             "warm_start_count": len(warm), "relocation_probability": values["relocation_probability"],
             "hypervolume_investment_scale": scale,
+            "final_normalized_hypervolume": archive.hypervolume(investment, scale),
             "termination": reason
         }, indent=2), encoding="utf-8")
         yield from archive.selected(budgets)

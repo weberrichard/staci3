@@ -62,7 +62,9 @@ def analyze(run):
     catalog = json.loads((run/"catalog.json").read_text())
     rows = read_csv(run/"results.csv")
     summary = read_csv(run/"summary.csv")
-    progress, optimizer_status, archive_counts = {}, {}, {}
+    searches=json.loads((run/"searches.json").read_text())
+    progress, optimizer_status, archive_counts, final_volumes = {}, {}, {}, {}
+    full_cost = math.fsum(sorted((unit_cost(c["diameter_mm"]) for c in catalog["candidates"]),reverse=True)[:max(manifest["resolved_budgets"])])
     pool = sqlite3.connect(run/"analysis_pool.sqlite3")
     pool.execute("PRAGMA cache_size=-2048")
     pool.executescript("""DROP TABLE IF EXISTS fronts;
@@ -74,6 +76,9 @@ def analyze(run):
         for path in sorted((run/"searches"/"nsga2").glob("*/archive.sqlite3")):
             seed = int(path.parent.name)
             optimizer_status[seed] = json.loads(path.with_name("optimizer_status.json").read_text())
+            search=searches[f"nsga2:{seed}"]
+            if not search.get("replayed_completed_search",False):
+                optimizer_status[seed]["evaluations"]=search["workflow_proposals"]
             if optimizer_status[seed]["investment_objective"] != "valve_cost_eur":
                 raise ValueError("This report requires genuine cost/gamma optimization")
             with closing(readonly(path)) as db:
@@ -82,6 +87,7 @@ def analyze(run):
                 # best-per-K table, then compare every exported front record.
                 with path.with_name("pareto_front.jsonl").open() as source:
                     best_gamma = math.inf
+                    volume, previous_gamma = 0., 1.05
                     for k,gamma,cost in db.execute("SELECT k,gamma,valve_cost_eur FROM layouts ORDER BY valve_cost_eur,gamma,positions"):
                         if gamma < best_gamma:
                             line = source.readline()
@@ -91,9 +97,12 @@ def analyze(run):
                             if (k,gamma,cost) != (row["n_valves"],row["gamma"],row["valve_cost_eur"]):
                                 raise ValueError("Exported cost front disagrees with all archived evaluations")
                             pool.execute("INSERT OR IGNORE INTO fronts VALUES (?,?,?,?)", (seed,k,gamma,cost))
+                            volume += (1.05-cost/full_cost)*(previous_gamma-gamma)
+                            previous_gamma=gamma
                             best_gamma = gamma
                     if source.readline():
                         raise ValueError("Exported front contains dominated or duplicate records")
+                    final_volumes[seed]=volume
                 for row in rows:
                     if row["method"] == "nsga2" and int(row["seed"]) == seed:
                         k = int(row["n_valves"])
@@ -109,7 +118,6 @@ def analyze(run):
         pool.commit()
         if not progress:
             raise ValueError("No native NSGA-II cost optimization archive found")
-        full_cost = math.fsum(sorted((unit_cost(c["diameter_mm"]) for c in catalog["candidates"]),reverse=True)[:max(manifest["resolved_budgets"])])
         best_gamma, front_count, pooled_hv, previous_gamma = math.inf, 0, 0., 1.05
         with (run/"pooled_cost_front.csv").open("w", newline="") as target:
             writer = csv.DictWriter(target, fieldnames=["seed","n_valves","gamma","valve_cost_eur"])
@@ -151,8 +159,10 @@ def analyze(run):
         volumes = [r["normalized_hypervolume"] for r in entries]
         tail = max(0,len(volumes)-51)
         convergence[seed] = dict(generations=len(entries), archive_layouts=archive_counts[seed],
-                                final_hypervolume=volumes[-1], pooled_hypervolume_gap=pooled_hv-volumes[-1],
-                                last_50_generation_relative_gain=(volumes[-1]-volumes[tail])/max(volumes[-1],1e-15),
+                                final_hypervolume=final_volumes[seed],
+                                last_completed_generation_hypervolume=volumes[-1],
+                                pooled_hypervolume_gap=pooled_hv-final_volumes[seed],
+                                last_50_generation_relative_gain=(final_volumes[seed]-volumes[tail])/max(final_volumes[seed],1e-15),
                                 peak_generation_rss_bytes=max(r["rss_bytes"] or 0 for r in entries),
                                 optimizer_status=optimizer_status[seed])
     comparisons = []
@@ -183,11 +193,11 @@ def analyze(run):
                                "Equipment prices only; installation and maintenance excluded",
                                "Shared-cache elapsed times are operational, not cold-cache rankings"])
     write_json(run/"analysis_summary.json", report)
-    plot_convergence(run, progress, pooled_hv)
+    plot_convergence(run, progress, pooled_hv, final_volumes, optimizer_status)
     return report
 
 
-def plot_convergence(run, progress, pooled_hv):
+def plot_convergence(run, progress, pooled_hv, final_volumes, optimizer_status):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -195,10 +205,13 @@ def plot_convergence(run, progress, pooled_hv):
     for seed, entries in progress.items():
         x = [r["generation"] for r in entries]
         y = [r["normalized_hypervolume"] for r in entries]
+        if optimizer_status[seed]["evaluations"] > entries[-1]["evaluations"]:
+            fraction=(optimizer_status[seed]["evaluations"]-entries[-1]["evaluations"])/entries[-1]["population_size"]
+            x.append(x[-1]+min(1.,fraction)); y.append(final_volumes[seed])
         axes[0].plot(x,y,linewidth=1,label=str(seed))
         axes[1].plot(x,[max(0.,pooled_hv-v) for v in y],linewidth=1)
-    axes[0].set(xlabel="Generation",ylabel="Normalized archive hypervolume",title="NSGA-II cost–vulnerability convergence")
-    axes[1].set(xlabel="Generation",ylabel="Hypervolume gap to pooled evaluated front",title="Remaining observed gap (not global error)")
+    axes[0].set(xlabel="Generation (final partial batch included)",ylabel="Normalized archive hypervolume",title="NSGA-II cost–vulnerability convergence")
+    axes[1].set(xlabel="Generation (final partial batch included)",ylabel="Hypervolume gap to pooled evaluated front",title="Remaining observed gap (not global error)")
     axes[0].legend(title="Seed",fontsize=7,ncol=2)
     for axis in axes:
         axis.set_xlim(left=0); axis.set_ylim(bottom=0); axis.grid(alpha=.25)

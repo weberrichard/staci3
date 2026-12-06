@@ -202,6 +202,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(summary, (output/"summary.csv").read_text())
         self.assertEqual(json.loads((output/"run_status.json").read_text())["counts"]["executed"], 0)
+        self.assertTrue(json.loads((output/"searches.json").read_text())["nsga2:11"]["replayed_completed_search"])
         config["evaluation_workers"] = 2
         path.write_text(json.dumps(config))
         parallel = self.root/"nsga-parallel"
@@ -262,6 +263,31 @@ class IntegrationTests(unittest.TestCase):
         process=subprocess.run(command,capture_output=True,text=True,timeout=60)
         self.assertNotEqual(process.returncode,0)
         self.assertEqual(json.loads((output/"analysis_status.json").read_text())["status"],"failed")
+
+    def test_completed_time_limited_search_is_frozen_on_replay(self):
+        config={"schema_version":1,"input":str(self.input),"evaluator":EVALUATOR,
+                "candidate_policy":"all_pipe_ends","budgets":[0,2,4],"seeds":[11],
+                "evaluation_workers":2,"max_objective_evaluations":8000,
+                "methods":[{"id":"nsga2","strategy":"nsga2","investment_objective":"valve_cost_eur",
+                            "population_size":8,"generations":1000,"max_time_s":1.0}]}
+        path=self.root/"time-config.json"; path.write_text(json.dumps(config))
+        output=self.root/"time-run"
+        command=[sys.executable,str(HERE/"workflow.py"),"run","--config",str(path),"--output",str(output)]
+        process=subprocess.run(command,capture_output=True,text=True,timeout=60)
+        self.assertEqual(process.returncode,0,process.stderr)
+        status_path=output/"searches"/"nsga2"/"11"/"optimizer_status.json"
+        first_status=status_path.read_text()
+        self.assertEqual(json.loads(first_status)["termination"],"time_limit")
+        summary=(output/"summary.csv").read_text()
+        front=(status_path.parent/"pareto_front.jsonl").read_text()
+        process=subprocess.run(command,capture_output=True,text=True,timeout=60)
+        self.assertEqual(process.returncode,0,process.stderr)
+        self.assertEqual(first_status,status_path.read_text())
+        self.assertEqual(summary,(output/"summary.csv").read_text())
+        self.assertEqual(front,(status_path.parent/"pareto_front.jsonl").read_text())
+        self.assertEqual(json.loads((output/"run_status.json").read_text())["counts"]["executed"],0)
+        self.assertTrue(json.loads((output/"searches.json").read_text())["nsga2:11"]["replayed_completed_search"])
+        self.assertGreater(json.loads((output/"first_completion.json").read_text())["run_status"]["counts"]["executed"],0)
 
     def test_existing_closed_valve_is_not_silently_removed(self):
         path=self.root/"closed.inp"
