@@ -51,6 +51,7 @@ def compare(runs, output):
                 x=[int(r["n_valves"]) for r in table]
                 for method in ("nsga2","criticality"):
                     axis.plot(x,[float(r[method+"_gamma_mean"]) for r in table],
+                              marker="o",markersize=3,linewidth=1.5,
                               color=colors[method],label=labels[method]+" (best/K mean)")
                     axis.fill_between(x,[float(r[method+"_gamma_min"]) for r in table],
                                       [float(r[method+"_gamma_max"]) for r in table],color=colors[method],alpha=.12)
@@ -72,11 +73,11 @@ def compare(runs, output):
         for axis in list(axes.flat)[len(runs):]:
             axis.set_visible(False)
         handles,names=axes[0,0].get_legend_handles_labels()
-        fig.legend(handles,names,loc="lower center",ncol=3,fontsize=8,bbox_to_anchor=(.5,.015))
+        fig.legend(handles,names,loc="lower center",ncol=3,fontsize=8,bbox_to_anchor=(.5,.055))
         note=("NSGA-II: nondominated evaluated cost–γ front; greedy: complete removal path. Equipment costs only."
               if metric=="cost" else "NSGA-II: best archived γ at each count, although search optimized cost; bands: observed seed min–max.")
         fig.text(.5,.005,textwrap.fill(note,width=85 if ncols==1 else 180),ha="center",fontsize=7,va="bottom")
-        fig.tight_layout(rect=(0,.17 if nrows==1 else .10,1,1))
+        fig.tight_layout(rect=(0,.22 if nrows==1 else .14,1,1))
         for extension in ("png","svg"):
             fig.savefig(output/f"comparison_{metric}_all_networks.{extension}",dpi=300)
         plt.close(fig)
