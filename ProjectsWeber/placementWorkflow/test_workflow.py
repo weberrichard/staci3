@@ -216,6 +216,10 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual([r["n_valves"] for r in steps],[4,3,2,1,0])
             self.assertTrue(all(len(r["positions"])==r["n_valves"] for r in steps))
         self.assertEqual(report["candidate_positions"],4)
+        self.assertEqual(report["greedy_selected_points"],10)
+        self.assertLessEqual(report["greedy_points_dominated_by_nsga2"],10)
+        original=next(r for r in report["reference_benchmarks"] if r["reference"]=="original")
+        self.assertEqual(original["cheapest_greedy_no_worse_gamma"]["valve_cost_eur"],0.)
         self.assertGreater(report["pooled_front_points"],1)
         self.assertTrue((output/"nsga2_convergence.png").stat().st_size>1000)
         combined=self.root/"combined-figures"

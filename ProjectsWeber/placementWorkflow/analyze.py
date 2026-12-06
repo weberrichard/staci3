@@ -120,6 +120,9 @@ def analyze(run):
                     pooled_hv += (1.05-cost/full_cost)*(previous_gamma-gamma)
                     previous_gamma = gamma; best_gamma = gamma; front_count += 1
         benchmarks = []
+        greedy_points=[dict(seed=int(r["seed"]),n_valves=int(r["n_valves"]),
+                            gamma=float(r["gamma"]),valve_cost_eur=float(r["valve_cost_eur"]))
+                       for r in rows if r["method"]=="criticality"]
         for reference in (r for r in rows if r["kind"] == "reference"):
             cost, gamma = float(reference["valve_cost_eur"]), float(reference["gamma"])
             best_at_budget = pool.execute("SELECT seed,k,gamma,cost FROM fronts WHERE cost<=? ORDER BY gamma,cost LIMIT 1", (cost,)).fetchone()
@@ -129,7 +132,17 @@ def analyze(run):
             benchmarks.append(dict(reference=reference["method"], seed=int(reference["seed"]),
                                    reference_gamma=gamma, reference_cost_eur=cost,
                                    best_nsga2_within_cost=point(best_at_budget),
-                                   cheapest_nsga2_no_worse_gamma=point(cheapest_at_gamma)))
+                                   cheapest_nsga2_no_worse_gamma=point(cheapest_at_gamma),
+                                   best_greedy_within_cost=min((r for r in greedy_points if r["valve_cost_eur"]<=cost),
+                                                              key=lambda r:(r["gamma"],r["valve_cost_eur"]),default=None),
+                                   cheapest_greedy_no_worse_gamma=min((r for r in greedy_points if r["gamma"]<=gamma+1e-12),
+                                                                      key=lambda r:(r["valve_cost_eur"],r["gamma"]),default=None)))
+        dominated_greedy = 0
+        for r in greedy_points:
+            better=pool.execute("SELECT gamma,cost FROM fronts WHERE cost<=? ORDER BY gamma,cost LIMIT 1",
+                                (r["valve_cost_eur"],)).fetchone()
+            if better and better[0]<=r["gamma"]+1e-12 and (better[0]<r["gamma"]-1e-12 or better[1]<r["valve_cost_eur"]-1e-8):
+                dominated_greedy += 1
     finally:
         pool.close()
     greedy_steps = validate_greedy(run, manifest, rows)
@@ -161,6 +174,7 @@ def analyze(run):
                   physics=manifest["config"]["physics"], cost_model=manifest["valve_cost_model"],
                   counts=status["counts"], pooled_front_points=front_count, pooled_normalized_hypervolume=pooled_hv,
                   greedy_validated_steps=greedy_steps, convergence=convergence, reference_benchmarks=benchmarks,
+                  greedy_selected_points=len(greedy_points), greedy_points_dominated_by_nsga2=dominated_greedy,
                   reference_summary=[r for r in summary if r["kind"] == "reference"],
                   max_cost_extrapolated_valves=max(int(r["cost_extrapolated_valves"]) for r in rows),
                   limitations=["Heuristic front; no proof of global optimality",
