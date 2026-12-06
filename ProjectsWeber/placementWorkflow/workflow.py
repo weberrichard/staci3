@@ -179,7 +179,7 @@ def validate(raw):
         ids.add(name)
         if strategy not in STRATEGIES or method.get("objective", "gamma") not in OBJECTIVES:
             raise ValueError("Unknown strategy/objective")
-        if strategy == "external":
+        if strategy == "external" or (strategy == "nsga2" and "placements" in method):
             method["placements"] = str(Path(method["placements"]).resolve(strict=True))
         if strategy == "nsga2":
             nsga2_settings(method, cap=config["max_objective_evaluations"])
@@ -202,7 +202,7 @@ def prepare(config, output):
                 "package_versions": versions,
                 "valve_cost_model": COST_MODEL,
                 "workflow_sources": {p.name: digest(p) for p in source_files},
-                "external_sha256": {m["id"]: digest(m["placements"]) for m in config["methods"] if m["strategy"] == "external"}}
+                "external_sha256": {m["id"]: digest(m["placements"]) for m in config["methods"] if "placements" in m}}
     context_hash = json_hash(identity)
     manifest = output / "manifest.json"
     if manifest.exists() and json.loads(manifest.read_text())["context_sha256"] != context_hash:
@@ -248,7 +248,7 @@ def prepare(config, output):
     git = subprocess.run(["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"], capture_output=True, text=True)
     identity["git_revision"] = git.stdout.strip() if git.returncode == 0 else None
     for method in config["methods"]:
-        if method["strategy"] == "external":
+        if method["strategy"] == "external" or (method["strategy"] == "nsga2" and "placements" in method):
             for seed in config["seeds"]:
                 context = SimpleNamespace(catalog=data, budgets=budgets, seed=seed,
                                           catalog_hash=identity["catalog_sha256"], input_hash=identity["input_sha256"])
@@ -382,6 +382,8 @@ def execute(config, output):
     for method in config["methods"]:
         for seed in config["seeds"]:
             start = time.perf_counter(); before = evaluator.counts.copy(); proposals = 0
+            if "placements" in method and digest(method["placements"]) != manifest["external_sha256"][method["id"]]:
+                raise ValueError("External/warm-start placements changed during the run")
 
             def fitness_many(placements, objective):
                 nonlocal proposals
@@ -419,6 +421,8 @@ def execute(config, output):
                                       max_objective_evaluations=config["max_objective_evaluations"],
                                       valve_unit_costs=[unit_cost(c["diameter_mm"]) for c in catalog["candidates"]],
                                       catalog_hash=manifest["catalog_sha256"], input_hash=manifest["input_sha256"])
+            if method["strategy"] == "nsga2" and "placements" in method:
+                context.initial_layouts = list(STRATEGIES["external"](context, method))
             placements = list(STRATEGIES[method["strategy"]](context, method))
             if sorted(k for k, _ in placements) != manifest["resolved_budgets"]:
                 raise ValueError("Method did not return exactly one layout per requested budget")

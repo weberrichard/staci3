@@ -170,6 +170,7 @@ class IntegrationTests(unittest.TestCase):
 
     def test_nsga2_cpp_pipeline_replays_without_new_hydraulic_calls(self):
         config = {"schema_version": 1, "input": str(self.input), "evaluator": EVALUATOR,
+                  "candidate_policy":"all_pipe_ends",
                   "budgets": [0, 2, 4], "seeds": [11], "max_objective_evaluations": 24,
                   "methods": [{"id": "nsga2", "strategy": "nsga2", "investment_objective": "valve_cost_eur", "population_size": 8, "generations": 3}]}
         path = self.root/"nsga-config.json"; path.write_text(json.dumps(config))
@@ -194,6 +195,19 @@ class IntegrationTests(unittest.TestCase):
                                  capture_output=True,text=True,timeout=60)
         self.assertEqual(process.returncode,0,process.stderr)
         self.assertEqual(summary,(parallel/"summary.csv").read_text())
+        warm=self.root/"warm.json"
+        manifest=json.loads((output/"manifest.json").read_text())
+        records=[json.loads(p.read_text()) for p in (output/"placements").glob("nsga2_*.json")]
+        warm.write_text(json.dumps({"schema_version":1,"catalog_sha256":manifest["catalog_sha256"],
+                                    "input_sha256":manifest["input_sha256"],"placements":records}))
+        config["methods"][0].update(placements=str(warm),relocation_probability=.5)
+        path.write_text(json.dumps(config))
+        seeded=self.root/"nsga-warm"
+        process=subprocess.run([sys.executable,str(HERE/"workflow.py"),"run","--config",str(path),"--output",str(seeded)],
+                               capture_output=True,text=True,timeout=60)
+        self.assertEqual(process.returncode,0,process.stderr)
+        optimizer=json.loads((seeded/"searches"/"nsga2"/"11"/"optimizer_status.json").read_text())
+        self.assertEqual(optimizer["warm_start_count"],3)
 
     def test_complete_analysis_validates_greedy_steps_and_exact_cost_front(self):
         config = {"schema_version":1, "input":str(self.input), "evaluator":EVALUATOR,

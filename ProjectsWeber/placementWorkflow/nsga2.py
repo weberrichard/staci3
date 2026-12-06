@@ -13,7 +13,8 @@ import time
 
 DEFAULTS = {"population_size": 24, "generations": 10,
             "crossover_probability": 0.9, "mutation_probability": None,
-            "investment_objective": "n_valves", "max_time_s": None}
+            "investment_objective": "n_valves", "max_time_s": None,
+            "relocation_probability": 0.0}
 
 
 def settings(options, budgets=None, candidate_count=None, cap=None):
@@ -21,7 +22,7 @@ def settings(options, budgets=None, candidate_count=None, cap=None):
     for key in ("population_size", "generations"):
         if type(values[key]) is not int or values[key] < (4 if key == "population_size" else 1):
             raise ValueError(f"NSGA-II {key} must be an integer >= {4 if key == 'population_size' else 1}")
-    for key in ("crossover_probability", "mutation_probability"):
+    for key in ("crossover_probability", "mutation_probability", "relocation_probability"):
         value = values[key]
         if value is None and key == "mutation_probability":
             continue
@@ -142,11 +143,13 @@ def nsga2_placements(context, options):
     size = len(context.catalog["candidates"])
     values = settings(options, budgets, size, context.max_objective_evaluations)
     investment = values["investment_objective"]
-    scale = math.fsum(context.valve_unit_costs) if investment == "valve_cost_eur" else size
+    scale = (math.fsum(sorted(context.valve_unit_costs, reverse=True)[:max(budgets)])
+             if investment == "valve_cost_eur" else max(budgets))
     directory = Path(context.search_directory)
     directory.mkdir(parents=True, exist_ok=True)
     archive = Archive(directory / "archive.sqlite3")
     fallback_rng = np.random.default_rng(context.seed)
+    warm = dict(getattr(context, "initial_layouts", []))
     started = time.monotonic()
     reason = "generation_limit"
 
@@ -160,8 +163,26 @@ def nsga2_placements(context, options):
             for i, row in enumerate(population):
                 # Guarantee that even a one-generation smoke covers every K.
                 k = budgets[i] if i < len(budgets) else int(rng.choice(budgets))
-                row[rng.choice(size, size=k, replace=False)] = True
+                if i < len(budgets) and k in warm:
+                    row[warm[k]] = True
+                else:
+                    row[rng.choice(size, size=k, replace=False)] = True
             return population
+
+    class ValveMutation(BitflipMutation):
+        def _do(self, problem, X, random_state=None, **kwargs):
+            rng = random_state if random_state is not None else fallback_rng
+            X = super()._do(problem, X, random_state=rng, **kwargs)
+            # A relocation explores same-K alternatives in a sparse chromosome;
+            # relying on two independent rare bit flips would be inefficient.
+            if values["relocation_probability"] > 0:
+                for row in X:
+                    if rng.random() < values["relocation_probability"]:
+                        on, off = np.flatnonzero(row), np.flatnonzero(~row)
+                        if len(on) and len(off):
+                            row[rng.choice(on)] = False
+                            row[rng.choice(off)] = True
+            return X
 
     class CountRepair(Repair):
         def _do(self, problem, X, random_state=None, **kwargs):
@@ -235,7 +256,7 @@ def nsga2_placements(context, options):
         mutation = values["mutation_probability"]
         algorithm = NSGA2(pop_size=values["population_size"], sampling=CountSampling(),
                           crossover=TwoPointCrossover(prob=values["crossover_probability"]),
-                          mutation=BitflipMutation(prob=1., prob_var=1./size if mutation is None else mutation),
+                          mutation=ValveMutation(prob=1., prob_var=1./size if mutation is None else mutation),
                           repair=CountRepair(), eliminate_duplicates=BinaryDuplicates())
         # Disable snapshots and deepcopy: copying the problem would also copy its
         # live evaluator/archive. Current populations have bounded size.
@@ -253,6 +274,8 @@ def nsga2_placements(context, options):
             "investment_objective": investment, "evaluations": algorithm.evaluator.n_eval,
             "generations_completed": algorithm.n_gen - 1,
             "wall_s": time.monotonic()-started, "history_snapshots": len(algorithm.history),
+            "warm_start_count": len(warm), "relocation_probability": values["relocation_probability"],
+            "hypervolume_investment_scale": scale,
             "termination": reason
         }, indent=2), encoding="utf-8")
         yield from archive.selected(budgets)

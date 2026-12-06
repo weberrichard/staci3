@@ -109,7 +109,7 @@ def analyze(run):
         pool.commit()
         if not progress:
             raise ValueError("No native NSGA-II cost optimization archive found")
-        full_cost = math.fsum(unit_cost(c["diameter_mm"]) for c in catalog["candidates"])
+        full_cost = math.fsum(sorted((unit_cost(c["diameter_mm"]) for c in catalog["candidates"]),reverse=True)[:max(manifest["resolved_budgets"])])
         best_gamma, front_count, pooled_hv, previous_gamma = math.inf, 0, 0., 1.05
         with (run/"pooled_cost_front.csv").open("w", newline="") as target:
             writer = csv.DictWriter(target, fieldnames=["seed","n_valves","gamma","valve_cost_eur"])
@@ -173,6 +173,7 @@ def analyze(run):
                   n_rule_count=manifest["n_rule_count"], seeds=manifest["config"]["seeds"],
                   physics=manifest["config"]["physics"], cost_model=manifest["valve_cost_model"],
                   counts=status["counts"], pooled_front_points=front_count, pooled_normalized_hypervolume=pooled_hv,
+                  hypervolume_investment_scale=full_cost,
                   greedy_validated_steps=greedy_steps, convergence=convergence, reference_benchmarks=benchmarks,
                   greedy_selected_points=len(greedy_points), greedy_points_dominated_by_nsga2=dominated_greedy,
                   reference_summary=[r for r in summary if r["kind"] == "reference"],

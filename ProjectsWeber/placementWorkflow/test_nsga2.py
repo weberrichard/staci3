@@ -75,7 +75,7 @@ class SettingsTests(unittest.TestCase):
 @unittest.skipUnless(importlib.util.find_spec("pymoo"), "Install requirements.txt for optimizer tests")
 class OptimizerTests(unittest.TestCase):
     def run_search(self, directory, seed=7, size=6, budgets=None, failed=False, generations=4,
-                   investment="n_valves", max_time_s=None):
+                   investment="n_valves", max_time_s=None, relocation=0., warm=None):
         budgets = list(range(size+1)) if budgets is None else budgets
         calls = []
 
@@ -91,10 +91,12 @@ class OptimizerTests(unittest.TestCase):
 
         context = SimpleNamespace(catalog={"candidates": list(range(size))}, budgets=budgets,
                                   valve_unit_costs=[100.*(i+1) for i in range(size)],
+                                  initial_layouts=warm or [],
                                   seed=seed, rng=random.Random(seed), fitness=fitness,
                                   search_directory=directory, max_objective_evaluations=12*generations)
         selected = list(nsga2_placements(context, {"population_size": 12, "generations": generations,
-                                                  "investment_objective": investment, "max_time_s": max_time_s}))
+                                                  "investment_objective": investment, "max_time_s": max_time_s,
+                                                  "relocation_probability": relocation}))
         self.assertLessEqual(len(calls), 12*generations)
         return selected, calls
 
@@ -160,6 +162,17 @@ class OptimizerTests(unittest.TestCase):
             self.assertEqual(len(selected), 7)
             self.assertLess(len(calls), 24)
             self.assertEqual(json.loads((root/"optimizer_status.json").read_text())["termination"], "time_limit")
+
+    def test_warm_layouts_and_relocation_keep_valid_individual_scores(self):
+        warm=[(k,list(range(k))) for k in range(7)]
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            selected,calls=self.run_search(root,investment="valve_cost_eur",warm=warm,relocation=1.)
+            self.assertEqual([layout for layout,_ in calls[:7]],[tuple(p) for _,p in warm])
+            self.assertEqual([k for k,_ in selected],list(range(7)))
+            status=json.loads((root/"optimizer_status.json").read_text())
+            self.assertEqual(status["warm_start_count"],7)
+            self.assertEqual(status["relocation_probability"],1.)
 
 
 if __name__ == "__main__":
