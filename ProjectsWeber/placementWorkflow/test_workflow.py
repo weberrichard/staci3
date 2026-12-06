@@ -211,6 +211,10 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(process.returncode,0,process.stderr)
         report=json.loads((output/"analysis_summary.json").read_text())
         self.assertEqual(report["greedy_validated_steps"],8)
+        for checkpoint in (output/"searches"/"criticality").glob("*/greedy_progress.jsonl"):
+            steps=[json.loads(line) for line in checkpoint.read_text().splitlines()]
+            self.assertEqual([r["n_valves"] for r in steps],[4,3,2,1,0])
+            self.assertTrue(all(len(r["positions"])==r["n_valves"] for r in steps))
         self.assertEqual(report["candidate_positions"],4)
         self.assertGreater(report["pooled_front_points"],1)
         self.assertTrue((output/"nsga2_convergence.png").stat().st_size>1000)
