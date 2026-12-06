@@ -199,18 +199,21 @@ def nsga2_placements(context, options):
         def _evaluate(self, X, out, **kwargs):
             scores = np.empty((len(X), 2), dtype=float)
             failed = np.zeros((len(X), 1))
-            for i, row in enumerate(X):
+            workers = getattr(context, "evaluation_workers", 1)
+            for start in range(0, len(X), workers):
                 if values["max_time_s"] is not None and time.monotonic()-started >= values["max_time_s"]:
                     raise SearchTimeLimit()
-                positions = np.flatnonzero(row).tolist()
-                gamma = context.fitness(positions, "gamma")
-                # Failed solves are infeasible, never a zero/better gamma. Finite
-                # penalties also keep crowding-distance arithmetic well defined.
-                failed[i, 0] = 0. if math.isfinite(gamma) else 1.
-                cost = math.fsum(context.valve_unit_costs[j] for j in positions)
-                scores[i] = (gamma if math.isfinite(gamma) else 2.,
-                             cost if investment == "valve_cost_eur" else len(positions))
-                archive.add(positions, gamma, cost)
+                layouts = [np.flatnonzero(row).tolist() for row in X[start:start+workers]]
+                gammas = (context.fitness_many(layouts, "gamma") if hasattr(context, "fitness_many")
+                          else [context.fitness(p, "gamma") for p in layouts])
+                for offset, (positions, gamma) in enumerate(zip(layouts, gammas)):
+                    i = start+offset
+                    # Failed solves are infeasible, never a zero/better gamma.
+                    failed[i, 0] = 0. if math.isfinite(gamma) else 1.
+                    cost = math.fsum(context.valve_unit_costs[j] for j in positions)
+                    scores[i] = (gamma if math.isfinite(gamma) else 2.,
+                                 cost if investment == "valve_cost_eur" else len(positions))
+                    archive.add(positions, gamma, cost)
             out["F"], out["G"] = scores, failed
 
     class Progress(Callback):

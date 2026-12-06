@@ -187,6 +187,40 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(summary, (output/"summary.csv").read_text())
         self.assertEqual(json.loads((output/"run_status.json").read_text())["counts"]["executed"], 0)
+        config["evaluation_workers"] = 2
+        path.write_text(json.dumps(config))
+        parallel = self.root/"nsga-parallel"
+        process = subprocess.run([sys.executable,str(HERE/"workflow.py"),"run","--config",str(path),"--output",str(parallel)],
+                                 capture_output=True,text=True,timeout=60)
+        self.assertEqual(process.returncode,0,process.stderr)
+        self.assertEqual(summary,(parallel/"summary.csv").read_text())
+
+    def test_complete_analysis_validates_greedy_steps_and_exact_cost_front(self):
+        config = {"schema_version":1, "input":str(self.input), "evaluator":EVALUATOR,
+                  "budgets":list(range(5)), "seeds":[11,23], "max_objective_evaluations":48, "evaluation_workers":2,
+                  "methods":[{"id":"criticality", "strategy":"greedy_removal", "objective":"gamma"},
+                             {"id":"nsga2", "strategy":"nsga2", "investment_objective":"valve_cost_eur",
+                              "population_size":12, "generations":4}]}
+        path=self.root/"analysis-config.json"; path.write_text(json.dumps(config))
+        output=self.root/"analysis-run"
+        process=subprocess.run([sys.executable,str(HERE/"workflow.py"),"run","--config",str(path),"--output",str(output)],
+                               capture_output=True,text=True,timeout=60)
+        self.assertEqual(process.returncode,0,process.stderr)
+        command=[sys.executable,str(HERE/"analyze.py"),"--run",str(output)]
+        process=subprocess.run(command,capture_output=True,text=True,timeout=60)
+        self.assertEqual(process.returncode,0,process.stderr)
+        report=json.loads((output/"analysis_summary.json").read_text())
+        self.assertEqual(report["greedy_validated_steps"],8)
+        self.assertEqual(report["candidate_positions"],4)
+        self.assertGreater(report["pooled_front_points"],1)
+        self.assertTrue((output/"nsga2_convergence.png").stat().st_size>1000)
+        front=next((output/"searches"/"nsga2").glob("*/pareto_front.jsonl"))
+        records=[json.loads(line) for line in front.read_text().splitlines()]
+        records[0]["gamma"]+=.1
+        front.write_text("".join(json.dumps(r)+"\n" for r in records))
+        process=subprocess.run(command,capture_output=True,text=True,timeout=60)
+        self.assertNotEqual(process.returncode,0)
+        self.assertEqual(json.loads((output/"analysis_status.json").read_text())["status"],"failed")
 
     def test_existing_closed_valve_is_not_silently_removed(self):
         path=self.root/"closed.inp"

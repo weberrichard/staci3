@@ -15,6 +15,8 @@ import re
 import statistics
 import subprocess
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from collections import defaultdict
 from methods import STRATEGIES, OBJECTIVES, canonical, n_rule, n_minus_one
@@ -57,6 +59,7 @@ class Evaluator:
         self.config, self.output, self.context_hash = config, output, context_hash
         self.input_hash, self.binary_hash = input_hash, binary_hash
         self.counts = dict(requests=0, cache_hits=0, executed=0, hydraulic_solves=0, failures=0)
+        self.lock = threading.Lock()
 
     def verify_context(self):
         if digest(self.config["input"]) != self.input_hash:
@@ -91,7 +94,7 @@ class Evaluator:
 
     def evaluate(self, positions=None, fidelity="full", original=False):
         self.verify_context()
-        self.counts["requests"] += 1
+        with self.lock: self.counts["requests"] += 1
         layout = "original" if original else sorted(positions)
         layout_hash = json_hash({"context": self.context_hash, "layout": layout})
         directory = self.output / "evaluations" / layout_hash
@@ -102,7 +105,8 @@ class Evaluator:
                 result = directory / "full.json"
         hit = result.exists()
         if hit:
-            data = json.loads(result.read_text()); self.counts["cache_hits"] += 1
+            data = json.loads(result.read_text())
+            with self.lock: self.counts["cache_hits"] += 1
         else:
             directory.mkdir(parents=True, exist_ok=True)
             selection = directory / "selection.ids"
@@ -110,13 +114,15 @@ class Evaluator:
                 selection.write_text("".join(f"{i}\n" for i in positions), encoding="utf-8")
             data = self.call("original" if original else "evaluate", result,
                              None if original else selection, fidelity)
-            self.counts["executed"] += 1
-            self.counts["hydraulic_solves"] += data.get("hydraulic_solves", 0)
-        with (self.output / "evaluation_trace.jsonl").open("a", encoding="utf-8") as trace:
-            trace.write(json.dumps({"layout_sha256": layout_hash, "fidelity": fidelity,
-                                    "cache_hit": hit, "status": data.get("status")}) + "\n")
+            with self.lock:
+                self.counts["executed"] += 1
+                self.counts["hydraulic_solves"] += data.get("hydraulic_solves", 0)
+        with self.lock:
+            with (self.output / "evaluation_trace.jsonl").open("a", encoding="utf-8") as trace:
+                trace.write(json.dumps({"layout_sha256": layout_hash, "fidelity": fidelity,
+                                        "cache_hit": hit, "status": data.get("status")}) + "\n")
         if data.get("status") != "ok":
-            self.counts["failures"] += 1
+            with self.lock: self.counts["failures"] += 1
             raise EvaluationFailed(f"{data.get('error', 'Evaluator failed')}: {result}")
         expected = ("gamma_approx", "sigma_gamma_approx") + (("gamma", "sigma_gamma") if fidelity == "full" else ())
         if any(not isinstance(data.get(k), (int, float)) or not math.isfinite(data[k]) for k in expected):
@@ -132,7 +138,7 @@ class Evaluator:
 
 def validate(raw):
     allowed = {"schema_version", "input", "evaluator", "candidate_policy", "budgets", "seeds",
-               "methods", "physics", "max_objective_evaluations", "evaluation_timeout_s", "title"}
+               "methods", "physics", "max_objective_evaluations", "evaluation_timeout_s", "title", "evaluation_workers"}
     if set(raw) - allowed or raw.get("schema_version") != 1:
         raise ValueError("Unknown config field or schema version")
     config = dict(raw)
@@ -155,6 +161,9 @@ def validate(raw):
         config.setdefault(key, default)
         if type(config[key]) is not int or config[key] <= 0:
             raise ValueError(f"{key} must be a positive integer")
+    config.setdefault("evaluation_workers", 1)
+    if type(config["evaluation_workers"]) is not int or not 1 <= config["evaluation_workers"] <= 8:
+        raise ValueError("evaluation_workers must be an integer from 1 to 8")
     if (not isinstance(config["seeds"], list) or not config["seeds"]
             or any(type(s) is not int or s < 0 for s in config["seeds"])
             or len(set(config["seeds"])) != len(config["seeds"])):
@@ -374,19 +383,38 @@ def execute(config, output):
         for seed in config["seeds"]:
             start = time.perf_counter(); before = evaluator.counts.copy(); proposals = 0
 
-            def fitness(positions, objective):
+            def fitness_many(placements, objective):
                 nonlocal proposals
-                if proposals >= config["max_objective_evaluations"]:
+                if proposals + len(placements) > config["max_objective_evaluations"]:
                     raise RuntimeError("Objective proposal budget exhausted")
-                proposals += 1
-                try:
-                    data, _, _ = evaluator.evaluate(positions, OBJECTIVES[objective])
-                    return data[objective]
-                except EvaluationFailed:
-                    return math.inf
+                proposals += len(placements)
+                # The single coordinator deduplicates before submission. No two
+                # workers can write the same layout/fidelity in one batch; all
+                # batches join before the next starts. Solver objects are never
+                # shared, and accounting/trace writes are protected by a lock.
+                keys = [tuple(sorted(p)) for p in placements]
+                unique = list(dict.fromkeys(keys))
+                def score(key):
+                    try:
+                        data, _, _ = evaluator.evaluate(list(key), OBJECTIVES[objective])
+                        return data[objective]
+                    except EvaluationFailed:
+                        return math.inf
+                workers = min(config["evaluation_workers"], len(unique))
+                if workers > 1:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        scores = list(pool.map(score, unique))
+                else:
+                    scores = [score(key) for key in unique]
+                by_key = dict(zip(unique, scores))
+                return [by_key[key] for key in keys]
+
+            def fitness(positions, objective):
+                return fitness_many([positions], objective)[0]
 
             context = SimpleNamespace(catalog=catalog, budgets=manifest["resolved_budgets"],
                                       rng=random.Random(seed), seed=seed, fitness=fitness,
+                                      fitness_many=fitness_many, evaluation_workers=config["evaluation_workers"],
                                       search_directory=output / "searches" / method["id"] / str(seed),
                                       max_objective_evaluations=config["max_objective_evaluations"],
                                       valve_unit_costs=[unit_cost(c["diameter_mm"]) for c in catalog["candidates"]],

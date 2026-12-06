@@ -59,8 +59,10 @@ def greedy_removal(context, options):
     if len(current) in context.budgets:
         yield len(current), current.copy()
     while len(current) > min(context.budgets):
-        trials = [(context.fitness([i for i in current if i != removed], objective), removed)
-                  for removed in current]
+        layouts = [[i for i in current if i != removed] for removed in current]
+        scores = (context.fitness_many(layouts, objective) if hasattr(context, "fitness_many")
+                  else [context.fitness(layout, objective) for layout in layouts])
+        trials = list(zip(scores, current))
         best = min(score for score, _ in trials)
         if not math.isfinite(best):
             raise RuntimeError("All candidate removals failed; inspect evaluation logs")

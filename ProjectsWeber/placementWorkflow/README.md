@@ -84,7 +84,7 @@ Each individual is evaluated separately with the common **full** hydraulic gamma
 
 Memory is independent of generation count: `save_history=False`, no optimizer deepcopy, no retained generation snapshots, bounded current populations, packed-bit duplicate keys instead of pairwise distance matrices, and a 2 MiB SQLite page cache. Population is capped at 1000 and population times candidate count at 2,000,000 bits. These are allocation guards, not a universal bound on total RSS. Each hydraulic call runs in a separate process with a timeout, redirected logs, and no captured stdout accumulation; process exit releases its solver memory. File hashing streams 1 MiB blocks. Generation progress records RSS on Linux, population size, and history length. The cache/archive grows **on disk**, so provision disk space and an explicit evaluation cap for a long campaign.
 
-Resume is deterministic replay using the physical disk cache, not unpickling or keeping the entire optimizer history in memory. The per-search SQLite archive and progress file are rebuilt; identical completed evaluations do not launch new hydraulic processes. One coordinator holds the run lock; this implementation is deliberately serial and does not share mutable solver objects across threads.
+Resume is deterministic replay using the physical disk cache, not unpickling or keeping the entire optimizer history in memory. The per-search SQLite archive and progress file are rebuilt; identical completed evaluations do not launch new hydraulic processes. One coordinator holds the run lock. `evaluation_workers` defaults to 1 and can be set to 2–8: only independent, isolated C++ subprocesses run concurrently. The coordinator canonicalizes/deduplicates each batch before submission, joins it before starting another, and protects cache accounting/trace writes with a lock. RNG use and SQLite archive writes remain on the coordinator thread. No mutable solver object is shared. Greedy removal evaluates the independent single-removal alternatives in a batch; NSGA-II uses chunks no larger than the worker count, so its time limit cannot leave a population-sized queue of new subprocesses. Existing calls still have their configured evaluation timeout. Worker pools close at every joined batch, retaining no growing future/task list. Set native BLAS/OpenMP thread counts to one when benchmarking multiple workers.
 
 ### Valve equipment cost
 
@@ -142,6 +142,18 @@ Re-running the same command reproduces the selected layouts and reuses cached ev
 - `vulnerability_vs_valves.png` and `.svg`: full gamma versus **actual** valve count. Lines show seed means; bands/error bars show observed min/max, not confidence intervals. Original/N/N−1 are reference markers, not interpolated method curves.
 - `vulnerability_vs_cost.png` and `.svg`: full gamma versus diameter-based equipment cost, with individual seed/reference points and an extrapolation note.
 - `run_status.json`: use a figure only when `status` is `complete` and `figure_valid` is true. Failed retries may leave a previous image file, which is not a valid new result.
+
+## Full analysis and independent validation
+
+For a complete comparison use IDs `criticality` (`greedy_removal`, `gamma`) and `nsga2` (`investment_objective=valve_cost_eur`), a common candidate universe, and every integer K from zero through N. Repeated seeds account for optimizer variability and greedy tie breaks. The reference rules are always recorded separately. Greedy removal minimizes the next full gamma; subtracting the same current gamma from each candidate gives the identical least-increase choice.
+
+After the run completes:
+
+```sh
+python analyze.py --run /external/runs/experiment
+```
+
+This does not launch hydraulics. It independently reconstructs each exact cost/gamma front from the full SQLite archive, checks the plotted best-per-K values against archive minima, verifies every greedy step is a one-valve removal with the minimum next gamma among all tested alternatives, and verifies monotone archive hypervolume and zero saved generation snapshots. It produces `analysis_summary.json`, aggregate `pooled_cost_front.csv`, `comparison_by_count.csv`, and `nsga2_convergence.png/.svg`. Reference comparisons use actual evaluated points within a cost budget or with no worse gamma, without inventing interpolation points. `analysis_status.json` must be complete with `report_valid=true`. Raw layouts/databases remain private. Report convergence diagnostics and actual termination reasons; a stable heuristic front is not proof of global optimality. Use a host-level total deadline and retain time for final validation and figure collection.
 
 The original design can lie outside the new-layout candidate universe and budget grid. It remains a reference point, not evidence of equal-budget algorithm performance. The smoke preset's few points and seeds must not be used to rank methods scientifically.
 
