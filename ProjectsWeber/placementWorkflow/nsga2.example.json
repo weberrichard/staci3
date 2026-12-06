@@ -10,6 +10,6 @@
   "evaluation_timeout_s": 60,
   "title": "NSGA-II short integration test — not a converged optimization",
   "methods": [
-    {"id": "nsga2", "strategy": "nsga2", "population_size": 8, "generations": 3}
+    {"id": "nsga2", "strategy": "nsga2", "investment_objective": "valve_cost_eur", "population_size": 8, "generations": 3}
   ]
 }

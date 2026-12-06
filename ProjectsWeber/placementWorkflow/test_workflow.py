@@ -171,7 +171,7 @@ class IntegrationTests(unittest.TestCase):
     def test_nsga2_cpp_pipeline_replays_without_new_hydraulic_calls(self):
         config = {"schema_version": 1, "input": str(self.input), "evaluator": EVALUATOR,
                   "budgets": [0, 2, 4], "seeds": [11], "max_objective_evaluations": 24,
-                  "methods": [{"id": "nsga2", "strategy": "nsga2", "population_size": 8, "generations": 3}]}
+                  "methods": [{"id": "nsga2", "strategy": "nsga2", "investment_objective": "valve_cost_eur", "population_size": 8, "generations": 3}]}
         path = self.root/"nsga-config.json"; path.write_text(json.dumps(config))
         output = self.root/"nsga-run"
         command = [sys.executable, str(HERE/"workflow.py"), "run", "--config", str(path), "--output", str(output)]

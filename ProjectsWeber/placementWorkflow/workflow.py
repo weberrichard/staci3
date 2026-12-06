@@ -275,6 +275,8 @@ def plot(summary, output, title, rows=None):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.ticker import MaxNLocator
+    labels = {"original":"Original network", "N":"N rule", "N_minus_one":"N−1 rule",
+              "nsga2":"NSGA-II", "criticality":"Greedy vulnerability"}
     fig, axis = plt.subplots(figsize=(8, 5))
     for method in sorted({r["method"] for r in summary}):
         points = sorted((r for r in summary if r["method"] == method), key=lambda r: r["n_valves"])
@@ -282,31 +284,65 @@ def plot(summary, output, title, rows=None):
         lo, hi = [r["gamma_min"] for r in points], [r["gamma_max"] for r in points]
         if points[0]["kind"] == "reference":
             axis.errorbar(x, y, yerr=[[a-b for a,b in zip(y,lo)], [a-b for a,b in zip(hi,y)]],
-                          fmt={"original":"*", "N":"s", "N_minus_one":"^"}[method], capsize=3, markersize=8, label=method)
+                          fmt={"original":"*", "N":"s", "N_minus_one":"^"}[method], capsize=3, markersize=8, label=labels.get(method, method))
         else:
-            line, = axis.plot(x, y, "o-", label=method)
+            line, = axis.plot(x, y, "o-", label=labels.get(method, method))
             axis.fill_between(x, lo, hi, color=line.get_color(), alpha=.15)
     axis.set(xlabel="Number of isolation valves", ylabel="Length-weighted relative demand shortfall, γ", title=title)
+    axis.set_xlim(left=0); axis.set_ylim(bottom=0)
     axis.xaxis.set_major_locator(MaxNLocator(integer=True)); axis.grid(alpha=.25); axis.legend()
     fig.text(.5, .005, "Lines: seed means; shading/error bars: observed min–max (not confidence intervals)", ha="center", fontsize=8)
     fig.tight_layout(rect=(0, .025, 1, 1))
     for extension in ("png", "svg"):
-        fig.savefig(output / ("vulnerability_vs_valves." + extension), dpi=180)
+        fig.savefig(output / ("vulnerability_vs_valves." + extension), dpi=300)
     plt.close(fig)
     if rows is not None:
         fig, axis = plt.subplots(figsize=(8, 5))
+        optimized_cost = False
         for method in sorted({r["method"] for r in rows}):
             members = [r for r in rows if r["method"] == method]
-            axis.scatter([r["valve_cost_eur"] for r in members], [r["gamma"] for r in members],
-                         marker={"original":"*", "N":"s", "N_minus_one":"^"}.get(method, "o"), label=method)
+            fronts = []
+            for path in sorted((output/"searches"/method).glob("*/pareto_front.jsonl")):
+                status = json.loads(path.with_name("optimizer_status.json").read_text())
+                if status["investment_objective"] != "valve_cost_eur":
+                    continue
+                # Bound rendering memory; complete, unthinned fronts stay on disk.
+                points = []
+                with path.open(encoding="utf-8") as source:
+                    for line in source:
+                        r = json.loads(line)
+                        points.append({k:r[k] for k in ("gamma", "valve_cost_eur", "n_valves")})
+                        if len(points) > 8000:
+                            points = points[::2]
+                fronts.extend(points)
+                if len(fronts) > 16000:
+                    fronts = fronts[::2]
+                axis.plot([r["valve_cost_eur"] for r in points], [r["gamma"] for r in points], alpha=.15, linewidth=.8)
+            if fronts:
+                optimized_cost = True
+                best, pooled = math.inf, []
+                for r in sorted(fronts, key=lambda r:(r["valve_cost_eur"], r["gamma"])):
+                    if r["gamma"] < best:
+                        pooled.append(r); best = r["gamma"]
+                axis.plot([r["valve_cost_eur"] for r in pooled], [r["gamma"] for r in pooled],
+                          "o-", markersize=3, linewidth=1.5, label=labels.get(method, method)+" cost–γ front")
+            elif members[0]["kind"] == "reference":
+                axis.scatter([r["valve_cost_eur"] for r in members], [r["gamma"] for r in members],
+                             marker={"original":"*", "N":"s", "N_minus_one":"^"}[method], s=55, label=labels.get(method, method), zorder=5)
+            else:
+                points = sorted((r for r in summary if r["method"] == method), key=lambda r:r["n_valves"])
+                axis.plot([r["valve_cost_eur_mean"] for r in points], [r["gamma_mean"] for r in points],
+                          "o-", markersize=3, label=labels.get(method, method)+" seed mean")
         axis.set(xlabel="Estimated valve equipment cost [EUR]", ylabel="Length-weighted relative demand shortfall, γ", title=title)
+        axis.set_xlim(left=0); axis.set_ylim(bottom=0)
         axis.grid(alpha=.25); axis.legend()
         extrapolated = max(r["cost_extrapolated_valves"] for r in rows)
-        fig.text(.5, .005, f"Same selected layouts as count plot; not a cost-optimized Pareto front. Extrapolated valves/layout: 0–{extrapolated}.",
+        note = "NSGA-II: pooled nondominated cost–γ evaluations; faint lines: individual seeds." if optimized_cost else "Selected count layouts; not a cost-optimized Pareto front."
+        fig.text(.5, .005, note+f" Extrapolated valves/layout: 0–{extrapolated}.",
                  ha="center", fontsize=7)
         fig.tight_layout(rect=(0, .025, 1, 1))
         for extension in ("png", "svg"):
-            fig.savefig(output / ("vulnerability_vs_cost." + extension), dpi=180)
+            fig.savefig(output / ("vulnerability_vs_cost." + extension), dpi=300)
         plt.close(fig)
 
 
@@ -362,7 +398,7 @@ def execute(config, output):
             elapsed = time.perf_counter()-start
             searches[search_id] = dict(method=method["id"], strategy=method["strategy"], seed=seed,
                                        objective=method.get("objective", "gamma"),
-                                       objectives=["gamma", "n_valves"] if method["strategy"]=="nsga2" else [method.get("objective", "gamma")],
+                                       objectives=["gamma", method.get("investment_objective", "n_valves")] if method["strategy"]=="nsga2" else [method.get("objective", "gamma")],
                                        workflow_proposals=proposals, generation_wall_s=elapsed,
                                        optimizer_cost_known=method["strategy"]!="external",
                                        optimizer_wall_s=None if method["strategy"]=="external" else elapsed,

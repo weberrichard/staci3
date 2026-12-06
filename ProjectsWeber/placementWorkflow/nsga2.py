@@ -8,10 +8,12 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import time
 
 
 DEFAULTS = {"population_size": 24, "generations": 10,
-            "crossover_probability": 0.9, "mutation_probability": None}
+            "crossover_probability": 0.9, "mutation_probability": None,
+            "investment_objective": "n_valves", "max_time_s": None}
 
 
 def settings(options, budgets=None, candidate_count=None, cap=None):
@@ -26,7 +28,12 @@ def settings(options, budgets=None, candidate_count=None, cap=None):
         if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
             raise ValueError(f"NSGA-II {key} must be between zero and one")
     if options.get("objective", "gamma") != "gamma":
-        raise ValueError("NSGA-II uses full gamma and actual valve count; surrogates are not interchangeable")
+        raise ValueError("NSGA-II uses full hydraulic gamma; surrogates are not interchangeable")
+    if values["investment_objective"] not in ("n_valves", "valve_cost_eur"):
+        raise ValueError("NSGA-II investment_objective must be n_valves or valve_cost_eur")
+    if values["max_time_s"] is not None and (type(values["max_time_s"]) not in (int, float)
+            or not math.isfinite(values["max_time_s"]) or values["max_time_s"] <= 0):
+        raise ValueError("NSGA-II max_time_s must be finite and positive")
     population = values["population_size"]
     if population > 1000:
         raise ValueError("NSGA-II population_size exceeds the bounded-memory limit of 1000")
@@ -59,6 +66,7 @@ previous evaluations. No unpickling of mutable optimizer/solver state is needed.
             DROP TABLE IF EXISTS best;
             CREATE TABLE layouts (positions TEXT PRIMARY KEY, k INTEGER, gamma REAL, valve_cost_eur REAL);
             CREATE TABLE best (k INTEGER PRIMARY KEY, gamma REAL, positions TEXT, valve_cost_eur REAL);
+            CREATE INDEX cost_gamma ON layouts(valve_cost_eur, gamma, positions);
         """)
         self.db.commit()
 
@@ -83,16 +91,35 @@ previous evaluations. No unpickling of mutable optimizer/solver state is needed.
                 raise RuntimeError(f"NSGA-II has no successful full hydraulic evaluation for K={k}")
             yield k, json.loads(row[0])
 
-    def export_front(self, path):
-        # A two-objective front needs only the best gamma per K. With K rising,
-        # strict improvement of gamma is equivalent to nondomination.
+    def front(self, objective="n_valves"):
+        if objective == "valve_cost_eur":
+            query = "SELECT k,gamma,positions,valve_cost_eur FROM layouts ORDER BY valve_cost_eur,gamma,positions"
+        elif objective == "n_valves":
+            query = "SELECT k,gamma,positions,valve_cost_eur FROM best ORDER BY k"
+        else:
+            raise ValueError("Unknown Pareto investment objective")
+        best_gamma = math.inf
+        for k, gamma, positions, cost in self.db.execute(query):
+            if gamma < best_gamma:
+                yield {"n_valves": k, "gamma": gamma, "valve_cost_eur": cost,
+                       "positions": json.loads(positions)}
+                best_gamma = gamma
+
+    def hypervolume(self, objective, scale):
+        # Exact two-dimensional dominated area, with normalized investment and
+        # gamma in [0,1], relative to the fixed (1.05, 1.05) reference point.
+        area, previous_gamma = 0., 1.05
+        for row in self.front(objective):
+            x = row[objective] / scale
+            gamma = min(1., max(0., row["gamma"]))
+            area += max(0., 1.05-x) * (previous_gamma-gamma)
+            previous_gamma = gamma
+        return area
+
+    def export_front(self, path, objective="n_valves"):
         with Path(path).open("w", encoding="utf-8") as target:
-            best_gamma = math.inf
-            for k, gamma, positions, cost in self.db.execute("SELECT k,gamma,positions,valve_cost_eur FROM best ORDER BY k"):
-                if gamma < best_gamma:
-                    target.write(json.dumps({"n_valves": k, "gamma": gamma, "valve_cost_eur": cost,
-                                             "positions": json.loads(positions)}) + "\n")
-                    best_gamma = gamma
+            for row in self.front(objective):
+                target.write(json.dumps(row) + "\n")
 
     def close(self):
         self.db.close()
@@ -114,10 +141,17 @@ def nsga2_placements(context, options):
     budgets = context.budgets
     size = len(context.catalog["candidates"])
     values = settings(options, budgets, size, context.max_objective_evaluations)
+    investment = values["investment_objective"]
+    scale = math.fsum(context.valve_unit_costs) if investment == "valve_cost_eur" else size
     directory = Path(context.search_directory)
     directory.mkdir(parents=True, exist_ok=True)
     archive = Archive(directory / "archive.sqlite3")
     fallback_rng = np.random.default_rng(context.seed)
+    started = time.monotonic()
+    reason = "generation_limit"
+
+    class SearchTimeLimit(Exception):
+        pass
 
     class CountSampling(Sampling):
         def _do(self, problem, n_samples, random_state=None, **kwargs):
@@ -166,13 +200,17 @@ def nsga2_placements(context, options):
             scores = np.empty((len(X), 2), dtype=float)
             failed = np.zeros((len(X), 1))
             for i, row in enumerate(X):
+                if values["max_time_s"] is not None and time.monotonic()-started >= values["max_time_s"]:
+                    raise SearchTimeLimit()
                 positions = np.flatnonzero(row).tolist()
                 gamma = context.fitness(positions, "gamma")
                 # Failed solves are infeasible, never a zero/better gamma. Finite
                 # penalties also keep crowding-distance arithmetic well defined.
                 failed[i, 0] = 0. if math.isfinite(gamma) else 1.
-                scores[i] = (gamma if math.isfinite(gamma) else 2., len(positions))
-                archive.add(positions, gamma, math.fsum(context.valve_unit_costs[i] for i in positions))
+                cost = math.fsum(context.valve_unit_costs[j] for j in positions)
+                scores[i] = (gamma if math.isfinite(gamma) else 2.,
+                             cost if investment == "valve_cost_eur" else len(positions))
+                archive.add(positions, gamma, cost)
             out["F"], out["G"] = scores, failed
 
     class Progress(Callback):
@@ -185,7 +223,9 @@ def nsga2_placements(context, options):
                 target.write(json.dumps({"generation": algorithm.n_gen,
                                          "evaluations": algorithm.evaluator.n_eval,
                                          "rss_bytes": rss, "history_snapshots": len(algorithm.history),
-                                         "population_size": len(algorithm.pop)}) + "\n")
+                                         "population_size": len(algorithm.pop),
+                                         "investment_objective": investment,
+                                         "normalized_hypervolume": archive.hypervolume(investment, scale)}) + "\n")
 
     try:
         (directory / "progress.jsonl").write_text("", encoding="utf-8")
@@ -196,11 +236,22 @@ def nsga2_placements(context, options):
                           repair=CountRepair(), eliminate_duplicates=BinaryDuplicates())
         # Disable snapshots and deepcopy: copying the problem would also copy its
         # live evaluator/archive. Current populations have bounded size.
-        minimize(PlacementProblem(), algorithm, ("n_gen", values["generations"]),
-                 seed=context.seed, callback=Progress(), save_history=False,
-                 copy_algorithm=False, copy_termination=False, verbose=False)
+        try:
+            minimize(PlacementProblem(), algorithm, ("n_gen", values["generations"]),
+                     seed=context.seed, callback=Progress(), save_history=False,
+                     copy_algorithm=False, copy_termination=False, verbose=False)
+            if algorithm.n_gen <= values["generations"]:
+                reason = "search_space_exhausted"
+        except SearchTimeLimit:
+            reason = "time_limit"
         archive.finish_generation()
-        archive.export_front(directory / "pareto_front.jsonl")
+        archive.export_front(directory / "pareto_front.jsonl", investment)
+        (directory / "optimizer_status.json").write_text(json.dumps({
+            "investment_objective": investment, "evaluations": algorithm.evaluator.n_eval,
+            "generations_completed": algorithm.n_gen - 1,
+            "wall_s": time.monotonic()-started, "history_snapshots": len(algorithm.history),
+            "termination": reason
+        }, indent=2), encoding="utf-8")
         yield from archive.selected(budgets)
     finally:
         archive.close()

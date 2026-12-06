@@ -1,11 +1,13 @@
 """Synthetic optimizer tests; no private topology is stored in this repository."""
 import importlib.util
+import itertools
 import json
 import math
 from pathlib import Path
 import random
 import sqlite3
 import tempfile
+from unittest.mock import patch
 from types import SimpleNamespace
 import unittest
 
@@ -54,10 +56,26 @@ class SettingsTests(unittest.TestCase):
             finally:
                 archive.close()
 
+    def test_cost_front_keeps_tradeoffs_at_the_same_valve_count(self):
+        with tempfile.TemporaryDirectory() as name:
+            archive = Archive(Path(name)/"archive.sqlite3")
+            try:
+                for positions, gamma, cost in [([0], .2, 100.), ([1], .4, 10.),
+                                               ([2, 3], .3, 50.), ([4, 5], .5, 80.)]:
+                    archive.add(positions, gamma, cost)
+                front = list(archive.front("valve_cost_eur"))
+                self.assertEqual([r["positions"] for r in front], [[1], [2, 3], [0]])
+                self.assertEqual([r["n_valves"] for r in front], [1, 2, 1])
+                self.assertAlmostEqual(archive.hypervolume("valve_cost_eur", 100.), .6775)
+                self.assertEqual(list(archive.selected([1]))[0][1], [0])
+            finally:
+                archive.close()
+
 
 @unittest.skipUnless(importlib.util.find_spec("pymoo"), "Install requirements.txt for optimizer tests")
 class OptimizerTests(unittest.TestCase):
-    def run_search(self, directory, seed=7, size=6, budgets=None, failed=False, generations=4):
+    def run_search(self, directory, seed=7, size=6, budgets=None, failed=False, generations=4,
+                   investment="n_valves", max_time_s=None):
         budgets = list(range(size+1)) if budgets is None else budgets
         calls = []
 
@@ -75,7 +93,8 @@ class OptimizerTests(unittest.TestCase):
                                   valve_unit_costs=[100.*(i+1) for i in range(size)],
                                   seed=seed, rng=random.Random(seed), fitness=fitness,
                                   search_directory=directory, max_objective_evaluations=12*generations)
-        selected = list(nsga2_placements(context, {"population_size": 12, "generations": generations}))
+        selected = list(nsga2_placements(context, {"population_size": 12, "generations": generations,
+                                                  "investment_objective": investment, "max_time_s": max_time_s}))
         self.assertLessEqual(len(calls), 12*generations)
         return selected, calls
 
@@ -115,6 +134,32 @@ class OptimizerTests(unittest.TestCase):
             # The finally block must release the DB even after failed selection.
             archive = Archive(Path(name) / "archive.sqlite3")
             archive.close()
+
+    def test_pymoo_receives_cost_not_count_as_second_objective(self):
+        import numpy as np
+        from pymoo.optimize import minimize
+        def checked_minimize(*args, **kwargs):
+            result = minimize(*args, **kwargs)
+            for ind in result.algorithm.pop:
+                positions = np.flatnonzero(ind.X)
+                expected = sum(100.*(i+1) for i in positions)
+                self.assertAlmostEqual(ind.F[1], expected)
+            return result
+        with tempfile.TemporaryDirectory() as name, patch("pymoo.optimize.minimize", side_effect=checked_minimize):
+            root = Path(name)
+            self.run_search(root, investment="valve_cost_eur")
+            progress = [json.loads(line) for line in (root/"progress.jsonl").read_text().splitlines()]
+            volumes = [r["normalized_hypervolume"] for r in progress]
+            self.assertTrue(all(b >= a-1e-14 for a, b in zip(volumes, volumes[1:])))
+            self.assertEqual(json.loads((root/"optimizer_status.json").read_text())["investment_objective"], "valve_cost_eur")
+
+    def test_time_limit_preserves_successful_archive_and_outputs(self):
+        with tempfile.TemporaryDirectory() as name, patch("nsga2.time.monotonic", side_effect=itertools.count()):
+            root = Path(name)
+            selected, calls = self.run_search(root, generations=20, investment="valve_cost_eur", max_time_s=20)
+            self.assertEqual(len(selected), 7)
+            self.assertLess(len(calls), 24)
+            self.assertEqual(json.loads((root/"optimizer_status.json").read_text())["termination"], "time_limit")
 
 
 if __name__ == "__main__":
