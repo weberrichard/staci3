@@ -130,7 +130,7 @@ The steady-state hydraulic model uses uniform configurable pressure-demand param
 
 The final figure **always** uses full hydraulic gamma, never the surrogate or sigma used during search. Nominal shortfall is recorded separately. Solver failures are saved as failures and cannot become a zero objective or a plotted valid point. A search may reject a failed candidate, but a failed final selection stops the run and invalidates the figure status.
 
-Each unique layout/fidelity has its own files. There is no shared `input.csv` or `results.txt` between fitness calls. Cache keys include input content, evaluator binary, physical/configuration context, and canonical positions. Seeds and source hashes are recorded. Changes to input, binary, physics, or configuration require a new output directory. External placement content is hashed as part of the context. A process lock prevents concurrent writers to one run directory.
+Each unique layout/fidelity is stored in the compressed SQLite evaluation store; native calls use bounded temporary scratch files. There is no shared `input.csv` or `results.txt` between fitness calls. Cache keys include input content, evaluator binary, physical/configuration context, and canonical positions. Seeds and source hashes are recorded. Changes to input, binary, physics, or configuration require a new output directory. External placement content is hashed as part of the context. A process lock prevents concurrent writers to one run directory.
 
 Re-running the same command reproduces the selected layouts and reuses cached evaluations. Search proposal counts, real evaluator executions, cache hits, hydraulic solves, and final evaluation costs are kept distinct. `searches.json` contains one accounting record per method/seed path, avoiding repeated charging of a greedy path at each plotted budget. Shared-cache wall times are operational run times, not fair cold-cache algorithm timing comparisons. For external methods, generation time means JSON import only; actual optimizer time is explicitly unknown/null and must not be reported as zero-cost optimization.
 
@@ -139,7 +139,7 @@ Re-running the same command reproduces the selected layouts and reuses cached ev
 - `config.json` for the smoke preset; `manifest.json`: provenance, hashes, resolved budgets, and package versions.
 - `catalog.json`: canonical candidate and physical-pipe graph data; confidential for real inputs.
 - `placements/`: selected exact-cardinality layouts and catalog hashes.
-- `evaluations/`: per-layout requests, full/approx results, and logs.
+- `evaluations.sqlite3`: compressed requests, full/approx results, and retained logs; legacy `evaluations/` or verified TAR backups remain readable/importable.
 - `evaluation_trace.jsonl`, `searches.json`: search/cache accounting.
 - `searches/<method>/<seed>/archive.sqlite3`, `progress.jsonl`, `pareto_front.jsonl`: NSGA-II finite evaluated layouts, generation/resource progress, and the gamma/count Pareto subset; private for real networks.
 - `results.csv`: one explicit method/seed/count record; `summary.csv`: means, sample standard deviation, min/max, and number of unique layouts.
@@ -273,3 +273,48 @@ generation deadlines, source snapshots and aggregate-only artifacts.
 Post-analysis streams the generation log, retaining bounded plot samples and an exact
 51-value hypervolume tail. Large per-count diagnostics are not retained for every
 past generation, so reporting does not reload the full optimizer history into RAM.
+
+## Compact cache and true generation checkpoints (storage v2)
+
+New evaluations use `evaluations.sqlite3`, with compressed payloads and SHA-256
+checksums. Only a bounded number of worker scratch files exist concurrently; they
+are deleted after the native result is committed. Old directory caches remain
+readable. Verified `evaluations.tar[.gz]` backups can be streamed into SQLite
+without extracting per-layout files; backups are retained. Historical cache
+maintenance must verify an archive against originals before unlinking sources.
+The streaming importer itself does not delete legacy data or backups.
+
+A generation checkpoint lives in the optimizer's own SQLite archive and commits
+atomically with that generation's archived scores. It contains current population,
+F/G, ranks, crowding, algorithm and fallback RNG states, completed generation,
+evaluation count and bounded convergence history. Resume rebuilds the current
+algorithm objects from these data, not from an untrusted pickle. Input, binary,
+physical catalog and cost-model contracts must match. A new per-launch time budget
+is applied; old work remains in historical accounting.
+
+Legacy archives have no saved live population/RNG. They are explicitly labelled
+`legacy_archive_recovery`: count minima, nondominated points and additional actual
+archive points form a recovery population; previous archive evaluations and the
+generation counter are retained. The old stochastic trajectory cannot be recovered
+exactly from those older files. New checkpoints use `exact_population_and_rng`.
+
+`campaign.py launch` accepts `--resume-run /private/previous/runs/network6`, or
+`--resume-latest-root /private/campaigns` to select the most advanced compatible
+stopped run automatically. `--max-hours-per-network` divides an independent network
+time allowance among the selected seeds. One baseline per launch provides separately
+controllable network jobs. Set worker counts appropriately when running two jobs
+concurrently. The Windows wrapper accepts `-Network 6 -MaxHours 8 -Workers 4` or
+`-Network 50 -MaxHours 12 -Workers 4`, defaulting to seed 11. The older
+`-MaxHoursPerSeed` override remains available, but network-wide `-MaxHours` is the
+recommended parameter. Both commands detach and retain laptop figure collection.
+
+`storage_limit` is a distinct exit reason when fewer than 1 GiB or 2048 available
+inodes remain at a generation boundary. This reserve is separate from the soft
+optimizer time limit and does not indicate convergence.
+
+`snapshot.py --run /private/interrupted/run --baseline /private/validated/baseline
+--output /private/snapshot` reads an archive without evaluating a single layout.
+It produces count, cost and convergence plots, including logarithmic variants,
+explicitly labelled as interrupted/non-converged. Only scalar aggregate results and
+plots should leave the server for real models. `test_cache_store.py` contains
+synthetic cache, TAR, checksum, inode-count and atomic-checkpoint regression tests.

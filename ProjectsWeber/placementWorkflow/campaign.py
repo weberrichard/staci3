@@ -13,12 +13,16 @@ import signal
 import subprocess
 import sys
 import time
+import sqlite3
+import gzip
+from contextlib import closing
 
 from workflow import digest, external_output, json_hash, prepare, validate, write_json
 from nsga2 import CONVERGENCE_DEFAULTS
+from cache_store import EvaluationStore
 
 HERE=Path(__file__).resolve().parent
-SOURCE_FILES=('workflow.py','methods.py','nsga2.py','valve_cost.py','analyze.py','compare.py','campaign.py')
+SOURCE_FILES=('workflow.py','methods.py','nsga2.py','valve_cost.py','analyze.py','compare.py','campaign.py','cache_store.py','snapshot.py')
 
 
 def read(path):
@@ -29,12 +33,47 @@ def label(path):
     return Path(path).name.split('-')[0]
 
 
+def latest_resume(baseline,root):
+    """Select the newest compatible stopped generation, never a live run."""
+    baseline=Path(baseline); identity=read(baseline/'manifest.json')
+    best=baseline; best_generation=-1; best_time=0.
+    for candidate in [baseline,*Path(root).glob('*/runs/'+label(baseline))]:
+        try:
+            with (candidate/'run.lock').open('rb') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                other=read(candidate/'manifest.json')
+                if any(other[k]!=identity[k] for k in ('input_sha256','evaluator_sha256','catalog_sha256','valve_cost_model')): continue
+                if other['config']['physics']!=identity['config']['physics']: continue
+                generation=0; modified=0.
+                for archive in (candidate/'searches/nsga2').glob('*/archive.sqlite3'):
+                    with closing(sqlite3.connect(archive.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+                        if db.execute("SELECT 1 FROM sqlite_master WHERE name='checkpoint'").fetchone():
+                            saved=db.execute('SELECT payload FROM checkpoint WHERE id=1').fetchone()
+                            if saved: generation=max(generation,json.loads(gzip.decompress(saved[0]))['generation'])
+                    progress=archive.with_name('progress.jsonl')
+                    if progress.exists():
+                        with progress.open() as source:
+                            for line in source:
+                                try: generation=max(generation,json.loads(line)['generation'])
+                                except json.JSONDecodeError: pass
+                    modified=max(modified,archive.stat().st_mtime)
+                if (generation,modified)>(best_generation,best_time):
+                    best,best_generation,best_time=candidate,generation,modified
+        except (FileNotFoundError,BlockingIOError,sqlite3.DatabaseError,KeyError): continue
+    return str(best.resolve())
+
+
 def prepare_refinement(baseline,output,settings):
     """Use evaluated warm points and a frozen, single greedy reference path."""
     baseline=Path(baseline).resolve(); output=external_output(output)
     if not read(baseline/'analysis_status.json').get('report_valid'):
         raise ValueError('Baseline analysis is not validated')
     old=read(baseline/'manifest.json'); catalog=read(baseline/'catalog.json')
+    recovery=Path(settings.get('resume_runs',{}).get(label(baseline),str(baseline))).resolve()
+    previous=read(recovery/'manifest.json')
+    if (previous['input_sha256']!=old['input_sha256'] or previous['evaluator_sha256']!=old['evaluator_sha256']
+        or read(recovery/'catalog.json')!=catalog or previous['config']['physics']!=old['config']['physics']):
+        raise ValueError('Resume run is physically incompatible with the baseline')
     if digest(old['config']['input'])!=old['input_sha256'] or digest(old['config']['evaluator'])!=old['evaluator_sha256']:
         raise ValueError('Baseline input or evaluator has changed')
     budgets=old['resolved_budgets']; seeds=settings['seeds']
@@ -42,12 +81,18 @@ def prepare_refinement(baseline,output,settings):
     greedy_rows=[r for r in rows if r['method']=='criticality']
     greedy_seed=min(int(r['seed']) for r in greedy_rows)
     warm=[]; reference=[]
+    recovered={}
+    for path in (recovery/'searches/nsga2').glob('*/archive.sqlite3'):
+        with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+            for k,gamma,positions,cost in db.execute('SELECT k,gamma,positions,valve_cost_eur FROM best'):
+                if k not in recovered or gamma<recovered[k][0]: recovered[k]=(gamma,json.loads(positions),cost)
     for k in budgets:
         choices=[r for r in rows if r['method'] in ('nsga2','criticality') and int(r['n_valves'])==k]
         best=min(choices,key=lambda r:(float(r['gamma']),float(r['valve_cost_eur']),r['method'],int(r['seed'])))
         def positions(row):
             return read(baseline/'placements'/f"{row['method']}_{row['seed']}_{k}.json")['positions']
         chosen=positions(best)
+        if k in recovered and recovered[k][0]<=float(best['gamma']): chosen=recovered[k][1]
         frozen=positions(next(r for r in greedy_rows if int(r['seed'])==greedy_seed and int(r['n_valves'])==k))
         for seed in seeds:
             warm.append(dict(seed=seed,n_valves=k,positions=chosen))
@@ -66,40 +111,45 @@ def prepare_refinement(baseline,output,settings):
                               population_size=population,generations=settings['generations'],
                               max_time_s=settings['max_hours_per_seed']*3600,
                               convergence=settings['convergence'],relocation_probability=.5,
+                              resume_from=str(recovery/'searches/nsga2'),
                               placements=str(output/'warm.json')),
                          dict(id='criticality',strategy='external',objective='gamma',
                               placements=str(output/'greedy-reference.json'))])
     config=validate(config); write_json(output/'config.json',config)
-    _,new_catalog,new=prepare(config,output)
+    evaluator,new_catalog,new=prepare(config,output)
+    evaluator.close()
     if new_catalog!=catalog or new['input_sha256']!=old['input_sha256'] or new['evaluator_sha256']!=old['evaluator_sha256']:
         raise ValueError('Physical cache identity changed')
     if config['physics']!=old['config']['physics']: raise ValueError('Physics changed')
     seen=set(); started=time.monotonic()
-    with (baseline/'evaluation_trace.jsonl').open() as source:
-        for line in source:
-            row=json.loads(line); key=row['layout_sha256']
-            if row['status']!='ok' or row['fidelity']!='full' or key in seen: continue
-            directory=baseline/'evaluations'/key
-            selection=directory/'selection.ids'
-            ids=[int(i) for i in selection.read_text().split()] if selection.exists() else 'original'
-            if key!=json_hash(dict(context=old['context_sha256'],layout=ids)):
-                raise ValueError('Baseline cache hash mismatch')
-            data=read(directory/'full.json')
-            if data.get('status')!='ok' or not math.isfinite(data['gamma']):
-                raise ValueError('Invalid baseline cache result')
-            target=output/'evaluations'/json_hash(dict(context=new['context_sha256'],layout=ids))
-            target.mkdir(parents=True)
-            for name in ('full.json','full.log'):
-                if (directory/name).exists():
-                    try: os.link(directory/name,target/name)
-                    except OSError as error:
-                        if error.errno!=errno.EXDEV: raise
-                        shutil.copy2(directory/name,target/name)
-            if ids!='original': (target/'selection.ids').write_text(''.join(f'{i}\n' for i in ids))
-            seen.add(key)
+    sources=list(dict.fromkeys((baseline,recovery)))
+    with EvaluationStore(output) as target:
+        for origin in sources:
+            identity=read(origin/'manifest.json')
+            with EvaluationStore(origin) as cache,(origin/'evaluation_trace.jsonl').open() as trace:
+                for line in trace:
+                    try: row=json.loads(line)
+                    except json.JSONDecodeError: continue
+                    key=row['layout_sha256']; token=(identity['context_sha256'],key)
+                    if row['status']!='ok' or row['fidelity']!='full' or token in seen: continue
+                    ids=cache.selection(key)
+                    if key!=json_hash(dict(context=identity['context_sha256'],layout=ids)):
+                        raise ValueError('Source cache hash mismatch')
+                    data=cache.get(key)
+                    if data is None or data.get('status')!='ok' or not math.isfinite(data['gamma']):
+                        raise ValueError('Missing/invalid source cache result')
+                    destination=json_hash(dict(context=new['context_sha256'],layout=ids))
+                    present=target.get(destination)
+                    if present is not None and not math.isclose(present['gamma'],data['gamma'],rel_tol=1e-12,abs_tol=1e-14):
+                        raise ValueError('Conflicting physical results')
+                    if present is None: target.put(destination,ids,data,commit=False)
+                    seen.add(token)
+                    if len(seen)%1000==0: target.db.commit()
+        target.db.commit()
     write_json(output/'baseline_reuse.json',dict(baseline=str(baseline),context=old['context_sha256'],
                successful_cached_layouts=len(seen),cache_import_s=time.monotonic()-started,
                greedy_seed=greedy_seed,greedy_is_frozen_reference=True,
+               recovery_run=str(recovery),
                warm_start='Best evaluated gamma per K from baseline NSGA-II and greedy'))
     return config
 
@@ -116,6 +166,7 @@ def report(run):
     for seed,values in summary['convergence'].items():
         status=values['optimizer_status']; search=searches[f'nsga2:{seed}']
         lines += [f"Seed {seed}: {status['termination']}; generations={status['generations_completed']}; wall_s={status['wall_s']:.3f}; new_native={search['executed']}",
+                  f"Resume: {status.get('resume_kind')}; previous generation={status.get('resumed_from_generation',0)}; earlier evaluations={status.get('historical_evaluations',0)}",
                   'Settings: '+json.dumps(status.get('convergence_settings')),
                   'Diagnostics: '+json.dumps(status.get('count_convergence'))]
     for ref in summary['reference_benchmarks']:
@@ -203,8 +254,16 @@ def launch(args):
     for name in SOURCE_FILES: shutil.copy2(HERE/name,snapshot/name)
     revision=subprocess.run(['git','-C',str(HERE),'rev-parse','HEAD'],capture_output=True,text=True)
     if revision.returncode==0: (snapshot/'SOURCE_REVISION').write_text(revision.stdout.strip()+'\n')
+    hours=args.max_hours_per_seed
+    if args.max_hours_per_network is not None:
+        if not math.isfinite(args.max_hours_per_network) or args.max_hours_per_network<=0: raise ValueError('Network time must be positive')
+        hours=args.max_hours_per_network/len(args.seeds)
+    recoveries={label(p):str(Path(p).resolve()) for p in args.resume_run}
+    if args.resume_latest_root:
+        for baseline in baselines: recoveries[label(baseline)]=latest_resume(baseline,args.resume_latest_root)
+    if set(recoveries)-{label(p) for p in baselines}: raise ValueError('Resume run has no matching network baseline')
     settings=dict(seeds=args.seeds,workers=args.workers,generations=args.generations,
-                  max_hours_per_seed=args.max_hours_per_seed,convergence=options)
+                  max_hours_per_seed=hours,convergence=options,resume_runs=recoveries)
     write_json(root/'job.json',dict(baselines=baselines,accepted_baselines=accepted,settings=settings,
                source_hashes={name:digest(snapshot/name) for name in SOURCE_FILES}))
     write_json(root/'status.json',dict(status='starting',networks={},artifacts=[]))
@@ -213,7 +272,7 @@ def launch(args):
                                  stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
                                  start_new_session=True,close_fds=True,cwd=root)
     write_json(root/'process.json',dict(pid=process.pid,started=time.time()))
-    print(json.dumps(dict(output=str(root),pid=process.pid,log=str(root/'campaign.log'))),flush=True)
+    print(json.dumps(dict(output=str(root),pid=process.pid,log=str(root/'campaign.log'),resume_sources=recoveries)),flush=True)
 
 
 def status(root):
@@ -251,9 +310,12 @@ def main():
     parser.add_argument('command',choices=('launch','worker','status','stop'))
     parser.add_argument('--output',required=True)
     parser.add_argument('--baseline',action='append',default=[])
+    parser.add_argument('--resume-run',action='append',default=[])
+    parser.add_argument('--resume-latest-root')
     parser.add_argument('--accepted-baseline',action='append',default=[])
     parser.add_argument('--seeds',type=int,nargs='+',default=[11,23,37])
     parser.add_argument('--max-hours-per-seed',type=float,default=6.)
+    parser.add_argument('--max-hours-per-network',type=float)
     parser.add_argument('--workers',type=int,choices=range(1,9),default=8)
     parser.add_argument('--generations',type=int,default=100000)
     for name,value in CONVERGENCE_DEFAULTS.items():

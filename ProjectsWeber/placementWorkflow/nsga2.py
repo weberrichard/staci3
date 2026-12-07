@@ -9,13 +9,15 @@ import os
 from pathlib import Path
 import sqlite3
 import time
+import gzip
 from collections import deque
+from contextlib import closing
 
 
 DEFAULTS = {"population_size": 24, "generations": 10,
             "crossover_probability": 0.9, "mutation_probability": None,
             "investment_objective": "n_valves", "max_time_s": None,
-            "relocation_probability": 0.0, "convergence": None}
+            "relocation_probability": 0.0, "convergence": None, "resume_from": None}
 
 CONVERGENCE_DEFAULTS = {"window_generations": 50, "min_generations": 200,
                         "change_atol": 1e-5, "change_rtol": 1e-3,
@@ -41,6 +43,8 @@ def settings(options, budgets=None, candidate_count=None, cap=None):
             or not math.isfinite(values["max_time_s"]) or values["max_time_s"] <= 0):
         raise ValueError("NSGA-II max_time_s must be finite and positive")
     convergence=values["convergence"]
+    if values['resume_from'] is not None and not isinstance(values['resume_from'],str):
+        raise ValueError('resume_from must be a search-root path')
     if convergence is not None:
         if not isinstance(convergence,dict) or set(convergence)-set(CONVERGENCE_DEFAULTS):
             raise ValueError("Unknown convergence settings")
@@ -112,19 +116,23 @@ class CountConvergence:
 class Archive:
     """Streaming, disk-backed archive with a small SQLite page cache.
 
-Recreated on deterministic replay: the common on-disk physical cache supplies
-previous evaluations. No unpickling of mutable optimizer/solver state is needed.
+    Fresh searches reset it; explicit resume preserves the evaluated archive and
+    structured population checkpoint. No optimizer/solver pickle is loaded.
 """
-    def __init__(self, path):
+    def __init__(self, path, resume=False):
         self.db = sqlite3.connect(path)
         self.db.execute("PRAGMA cache_size=-2048")
         self.db.execute("PRAGMA temp_store=FILE")
-        self.db.executescript("""
+        if not resume: self.db.executescript("""
             DROP TABLE IF EXISTS layouts;
             DROP TABLE IF EXISTS best;
-            CREATE TABLE layouts (positions TEXT PRIMARY KEY, k INTEGER, gamma REAL, valve_cost_eur REAL);
-            CREATE TABLE best (k INTEGER PRIMARY KEY, gamma REAL, positions TEXT, valve_cost_eur REAL);
-            CREATE INDEX cost_gamma ON layouts(valve_cost_eur, gamma, positions);
+            DROP TABLE IF EXISTS checkpoint;
+        """)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS layouts (positions TEXT PRIMARY KEY, k INTEGER, gamma REAL, valve_cost_eur REAL);
+            CREATE TABLE IF NOT EXISTS best (k INTEGER PRIMARY KEY, gamma REAL, positions TEXT, valve_cost_eur REAL);
+            CREATE INDEX IF NOT EXISTS cost_gamma ON layouts(valve_cost_eur, gamma, positions);
+            CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY,payload BLOB);
         """)
         self.db.commit()
 
@@ -182,6 +190,14 @@ previous evaluations. No unpickling of mutable optimizer/solver state is needed.
     def close(self):
         self.db.close()
 
+    def checkpoint(self,state):
+        payload=gzip.compress(json.dumps(state,allow_nan=False).encode())
+        self.db.execute('INSERT OR REPLACE INTO checkpoint VALUES(1,?)',(payload,))
+
+    def saved_state(self):
+        row=self.db.execute('SELECT payload FROM checkpoint WHERE id=1').fetchone()
+        return json.loads(gzip.decompress(row[0])) if row else None
+
 
 def nsga2_placements(context, options):
     # Lazy imports leave older methods usable without the optional optimizer.
@@ -195,6 +211,7 @@ def nsga2_placements(context, options):
     from pymoo.operators.crossover.pntx import TwoPointCrossover
     from pymoo.operators.mutation.bitflip import BitflipMutation
     from pymoo.optimize import minimize
+    from pymoo.core.population import Population
 
     budgets = context.budgets
     size = len(context.catalog["candidates"])
@@ -227,16 +244,56 @@ def nsga2_placements(context, options):
         context.original_optimizer_wall_s=status["wall_s"]
         yield from selected
         return
-    archive = Archive(directory / "archive.sqlite3")
+    source=Path(values['resume_from'])/str(context.seed) if values['resume_from'] else None
+    if source and (source/'archive.sqlite3').exists():
+        manifest_path=source.parents[2]/'manifest.json'
+        old=json.loads(manifest_path.read_text())
+        if (old['input_sha256']!=getattr(context,'input_hash',None)
+            or old['catalog_sha256']!=getattr(context,'catalog_hash',None)
+            or old['evaluator_sha256']!=getattr(context,'evaluator_hash',None)
+            or old['valve_cost_model']!=getattr(context,'valve_cost_model',None)
+            or old['config']['physics']!=getattr(context,'physics',None)):
+            raise ValueError('Resume physics/input/catalog contract mismatch')
+    if source and (source/'archive.sqlite3').exists() and not (directory/'archive.sqlite3').exists():
+        with closing(sqlite3.connect((source/'archive.sqlite3').resolve().as_uri()+'?mode=ro',uri=True)) as original:
+            target=sqlite3.connect(directory/'archive.sqlite3')
+            try: original.backup(target)
+            finally: target.close()
+    resuming=source is not None and (directory/'archive.sqlite3').exists()
+    archive = Archive(directory / "archive.sqlite3",resume=resuming)
+    if resuming and archive.db.execute('SELECT COUNT(*) FROM best').fetchone()[0]<len(budgets):
+        resuming=False  # retain partial scores, but initialize missing counts safely
     fallback_rng = np.random.default_rng(context.seed)
     warm = dict(getattr(context, "initial_layouts", []))
     started = time.monotonic()
     reason = "generation_limit"
     fitness_calls = 0
+    historical_evaluations=0; historical_wall_s=0.; resume_kind=None
+    resumed_from_generation=0
 
     monitor=CountConvergence(budgets,values["convergence"]) if values["convergence"] is not None else None
     last_diagnostics=None
     completed_generations=0
+
+    def scalar(value):
+        if value is None: return None
+        value=value.item() if hasattr(value,'item') else value
+        if isinstance(value,float) and math.isnan(value): raise ValueError('NaN in optimizer checkpoint')
+        if isinstance(value,float) and not math.isfinite(value): return 'inf' if value>0 else '-inf'
+        return value
+
+    def unscalar(value):
+        return math.inf if value=='inf' else -math.inf if value=='-inf' else value
+
+    def save_state(algorithm,elapsed):
+        pop=algorithm.pop
+        archive.checkpoint(dict(schema_version=1,size=size,budgets=budgets,seed=context.seed,
+            generation=algorithm.n_gen,evaluations=fitness_calls,elapsed_s=elapsed,
+            rng=algorithm.random_state.bit_generator.state,fallback_rng=fallback_rng.bit_generator.state,
+            positions=[np.flatnonzero(ind.X).tolist() for ind in pop],
+            F=pop.get('F').tolist(),G=pop.get('G').tolist(),
+            rank=[scalar(ind.get('rank')) for ind in pop],crowding=[scalar(ind.get('crowding')) for ind in pop],
+            convergence_history=list(monitor.history) if monitor else [],convergence_settings=values['convergence']))
 
     class CountSampling(Sampling):
         def _do(self, problem, n_samples, random_state=None, **kwargs):
@@ -322,20 +379,25 @@ def nsga2_placements(context, options):
     class Progress(Callback):
         def notify(self, algorithm):
             nonlocal reason,last_diagnostics,completed_generations
-            archive.finish_generation()
             completed_generations=algorithm.n_gen
-            elapsed=time.monotonic()-started
+            session_elapsed=time.monotonic()-started
+            elapsed=historical_wall_s+session_elapsed
             if monitor is not None:
                 scores=dict(archive.db.execute("SELECT k,gamma FROM best"))
                 last_diagnostics=monitor.update(algorithm.n_gen,scores)
-            timed_out=values["max_time_s"] is not None and elapsed>=values["max_time_s"]
+            timed_out=values["max_time_s"] is not None and session_elapsed>=values["max_time_s"]
             converged=last_diagnostics is not None and last_diagnostics["converged"]
-            if timed_out or converged:
-                reason="time_limit" if timed_out else "count_convergence"
+            import shutil
+            storage_low=(shutil.disk_usage(directory).free<1024**3 or os.statvfs(directory).f_favail<2048)
+            if timed_out or converged or storage_low:
+                reason="storage_limit" if storage_low else "time_limit" if timed_out else "count_convergence"
                 # Callback follows pymoo's termination update. Update again now,
                 # otherwise force_termination alone would allow an extra generation.
                 algorithm.termination.terminate()
                 algorithm.termination.update(algorithm)
+            # Population/RNG/history and archive minima commit in ONE transaction.
+            save_state(algorithm,elapsed)
+            archive.finish_generation()
             rss = None
             if Path("/proc/self/statm").exists():
                 rss = int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
@@ -346,11 +408,15 @@ def nsga2_placements(context, options):
                                          "population_size": len(algorithm.pop),
                                          "investment_objective": investment,
                                          "elapsed_s":elapsed,
+                                         "session_elapsed_s":session_elapsed,
                                          "count_convergence":last_diagnostics,
                                          "normalized_hypervolume": archive.hypervolume(investment, scale)}) + "\n")
 
     try:
-        (directory / "progress.jsonl").write_text("", encoding="utf-8")
+        if resuming and source and (source/'progress.jsonl').exists() and not (directory/'progress.jsonl').exists():
+            import shutil
+            shutil.copyfile(source/'progress.jsonl',directory/'progress.jsonl')
+        if not resuming: (directory / "progress.jsonl").write_text("", encoding="utf-8")
         mutation = values["mutation_probability"]
         algorithm = NSGA2(pop_size=values["population_size"], sampling=CountSampling(),
                           crossover=TwoPointCrossover(prob=values["crossover_probability"]),
@@ -358,15 +424,77 @@ def nsga2_placements(context, options):
                           repair=CountRepair(), eliminate_duplicates=BinaryDuplicates())
         # Disable snapshots and deepcopy: copying the problem would also copy its
         # live evaluator/archive. Current populations have bounded size.
-        minimize(PlacementProblem(), algorithm, ("n_gen", values["generations"]),
-                 seed=context.seed, callback=Progress(), save_history=False,
-                 copy_algorithm=False, copy_termination=False, verbose=False)
+        if resuming:
+            saved=archive.saved_state()
+            if saved is not None:
+                if saved['size']!=size or saved['budgets']!=budgets or saved['seed']!=context.seed:
+                    raise ValueError('Optimizer checkpoint contract differs')
+                resume_kind='exact_population_and_rng'
+            else:
+                # Legacy versions saved the archive but no live population/RNG.
+                # Reconstruct a diverse evaluated population; label this honestly.
+                resume_kind='legacy_archive_recovery'
+                chosen={}
+                for positions,gamma,cost in archive.db.execute('SELECT positions,gamma,valve_cost_eur FROM best ORDER BY k'):
+                    chosen[positions]=(gamma,cost)
+                for row in archive.front(investment):
+                    if len(chosen)>=values['population_size']: break
+                    chosen[json.dumps(row['positions'],separators=(',',':'))]=(row['gamma'],row['valve_cost_eur'])
+                for positions,gamma,cost in archive.db.execute('SELECT positions,gamma,valve_cost_eur FROM layouts ORDER BY rowid DESC LIMIT ?',(values['population_size'],)):
+                    if len(chosen)>=values['population_size']: break
+                    chosen.setdefault(positions,(gamma,cost))
+                latest={}
+                if (directory/'progress.jsonl').exists():
+                    with (directory/'progress.jsonl').open() as progress:
+                        for line in progress:
+                            try: latest=json.loads(line)
+                            except json.JSONDecodeError: pass
+                saved=dict(size=size,budgets=budgets,seed=context.seed,
+                    generation=latest.get('generation',0),evaluations=latest.get('evaluations',0),
+                    elapsed_s=latest.get('elapsed_s',0.),positions=[json.loads(p) for p in chosen],
+                    F=[[g,c if investment=='valve_cost_eur' else len(json.loads(p))] for p,(g,c) in chosen.items()],
+                    G=[[0.] for _ in chosen],rng=np.random.default_rng(context.seed).bit_generator.state,
+                    fallback_rng=fallback_rng.bit_generator.state,convergence_history=[])
+            historical_evaluations=saved['evaluations']; fitness_calls=historical_evaluations
+            historical_wall_s=saved['elapsed_s']; completed_generations=saved['generation']
+            resumed_from_generation=completed_generations
+            context.historical_evaluations=historical_evaluations
+            X=np.zeros((len(saved['positions']),size),dtype=bool)
+            for row,positions in zip(X,saved['positions']):
+                if positions!=sorted(set(positions)) or any(type(i) is not int or not 0<=i<size for i in positions):
+                    raise ValueError('Invalid checkpoint chromosome')
+                row[positions]=True
+            algorithm.setup(PlacementProblem(),termination=('n_gen',values['generations']),seed=context.seed,callback=Progress(),save_history=False)
+            F=np.asarray(saved['F']); G=np.asarray(saved['G'])
+            if F.shape!=(len(X),2) or G.shape!=(len(X),1) or not np.isfinite(F).all() or not np.isfinite(G).all():
+                raise ValueError('Invalid checkpoint fitness matrix')
+            pop=Population.new(X=X,F=F,G=G)
+            for ind in pop: ind.evaluated.update(('F','G','H'))
+            if 'rank' in saved:
+                pop.set('rank',np.asarray([unscalar(v) for v in saved['rank']],dtype=object))
+                pop.set('crowding',np.asarray([unscalar(v) for v in saved['crowding']],dtype=object))
+            else:
+                pop=algorithm.survival.do(algorithm.problem,pop,n_survive=len(pop),random_state=algorithm.random_state)
+            algorithm.pop=pop; algorithm.is_initialized=True; algorithm.n_iter=completed_generations+1
+            algorithm.start_time=time.time(); algorithm.evaluator.n_eval=historical_evaluations
+            algorithm.random_state.bit_generator.state=saved['rng']; fallback_rng.bit_generator.state=saved['fallback_rng']
+            algorithm._set_optimum()
+            if monitor and saved.get('convergence_settings')==values['convergence']:
+                monitor.history.extend(tuple(row) for row in saved['convergence_history'])
+            if completed_generations<values['generations']: algorithm.run()
+        else:
+            minimize(PlacementProblem(), algorithm, ("n_gen", values["generations"]),
+                     seed=context.seed, callback=Progress(), save_history=False,
+                     copy_algorithm=False, copy_termination=False, verbose=False)
         if reason=="generation_limit" and completed_generations<values["generations"]:
             reason = "search_space_exhausted"
         archive.finish_generation()
         archive.export_front(directory / "pareto_front.jsonl", investment)
         (directory / "optimizer_status.json").write_text(json.dumps({
             "investment_objective": investment, "evaluations": fitness_calls,
+            "historical_evaluations":historical_evaluations,"resume_kind":resume_kind,
+            "resumed_from_generation":resumed_from_generation,
+            "historical_wall_s":historical_wall_s,
             "pymoo_completed_generation_evaluations": algorithm.evaluator.n_eval,
             "generations_completed": completed_generations,
             "wall_s": time.monotonic()-started, "history_snapshots": len(algorithm.history),

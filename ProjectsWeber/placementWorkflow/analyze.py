@@ -16,6 +16,7 @@ import sqlite3
 
 from valve_cost import unit_cost
 from workflow import external_output, json_hash, write_json
+from cache_store import EvaluationStore
 
 
 def read_csv(path):
@@ -48,6 +49,11 @@ def read_generation_progress(path,limit=5000):
 
 
 def validate_greedy(run, manifest, rows):
+    with EvaluationStore(run,readonly=True) as cache:
+        return _validate_greedy(run,manifest,rows,cache)
+
+
+def _validate_greedy(run,manifest,rows,cache):
     validated = 0
     by_seed = {}
     for row in rows:
@@ -66,7 +72,8 @@ def validate_greedy(run, manifest, rows):
             for removed in current:
                 trial = [p for p in current if p != removed]
                 key = json_hash({"context":manifest["context_sha256"], "layout":trial})
-                data = json.loads((run/"evaluations"/key/"full.json").read_text())
+                data = cache.get(key)
+                if data is None: raise ValueError('Missing greedy trial in evaluation store')
                 if data.get("status") == "ok":
                     best = min(best, data["gamma"])
             if not math.isclose(float(members[k-1]["gamma"]), best, rel_tol=1e-12, abs_tol=1e-14):
@@ -100,7 +107,7 @@ def analyze(run):
             optimizer_status[seed] = json.loads(path.with_name("optimizer_status.json").read_text())
             search=searches[f"nsga2:{seed}"]
             if not search.get("replayed_completed_search",False):
-                optimizer_status[seed]["evaluations"]=search["workflow_proposals"]
+                optimizer_status[seed]["evaluations"]=search["workflow_proposals"]+search.get('historical_evaluations',0)
             if optimizer_status[seed]["investment_objective"] != "valve_cost_eur":
                 raise ValueError("This report requires genuine cost/gamma optimization")
             with closing(readonly(path)) as db:

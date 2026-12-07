@@ -16,12 +16,14 @@ import statistics
 import subprocess
 import time
 import threading
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from collections import defaultdict
 from methods import STRATEGIES, OBJECTIVES, canonical, n_rule, n_minus_one
 from nsga2 import DEFAULTS as NSGA2_OPTIONS, settings as nsga2_settings
 from valve_cost import MODEL as COST_MODEL, total_cost, unit_cost
+from cache_store import EvaluationStore
 
 
 def digest(path):
@@ -60,6 +62,11 @@ class Evaluator:
         self.input_hash, self.binary_hash = input_hash, binary_hash
         self.counts = dict(requests=0, cache_hits=0, executed=0, hydraulic_solves=0, failures=0)
         self.lock = threading.Lock()
+        self.cache=EvaluationStore(output)
+
+    def close(self): self.cache.close()
+    def __del__(self):
+        if hasattr(self,'cache'): self.cache.close()
 
     def verify_context(self):
         if digest(self.config["input"]) != self.input_hash:
@@ -97,23 +104,21 @@ class Evaluator:
         with self.lock: self.counts["requests"] += 1
         layout = "original" if original else sorted(positions)
         layout_hash = json_hash({"context": self.context_hash, "layout": layout})
-        directory = self.output / "evaluations" / layout_hash
-        result = directory / (fidelity + ".json")
-        if fidelity == "approx" and (directory / "full.json").exists():
-            candidate = json.loads((directory / "full.json").read_text())
-            if candidate.get("status") == "ok":
-                result = directory / "full.json"
-        hit = result.exists()
+        data=self.cache.get(layout_hash,fidelity)
+        if fidelity == "approx":
+            candidate = self.cache.get(layout_hash,'full')
+            if candidate is not None and candidate.get("status") == "ok": data=candidate
+        hit = data is not None
         if hit:
-            data = json.loads(result.read_text())
             with self.lock: self.counts["cache_hits"] += 1
         else:
-            directory.mkdir(parents=True, exist_ok=True)
-            selection = directory / "selection.ids"
-            if not original:
-                selection.write_text("".join(f"{i}\n" for i in positions), encoding="utf-8")
-            data = self.call("original" if original else "evaluate", result,
-                             None if original else selection, fidelity)
+            scratch=self.output/'scratch'; scratch.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=scratch) as name:
+                directory=Path(name); selection=directory/'selection.ids'; result=directory/(fidelity+'.json')
+                if not original: selection.write_text(''.join(f'{i}\n' for i in positions))
+                data=self.call('original' if original else 'evaluate',result,None if original else selection,fidelity)
+                log=result.with_suffix('.log')
+                self.cache.put(layout_hash,layout,data,log.read_bytes() if log.exists() else b'',fidelity)
             with self.lock:
                 self.counts["executed"] += 1
                 self.counts["hydraulic_solves"] += data.get("hydraulic_solves", 0)
@@ -123,10 +128,10 @@ class Evaluator:
                                         "cache_hit": hit, "status": data.get("status")}) + "\n")
         if data.get("status") != "ok":
             with self.lock: self.counts["failures"] += 1
-            raise EvaluationFailed(f"{data.get('error', 'Evaluator failed')}: {result}")
+            raise EvaluationFailed(f"{data.get('error', 'Evaluator failed')}: {layout_hash}")
         expected = ("gamma_approx", "sigma_gamma_approx") + (("gamma", "sigma_gamma") if fidelity == "full" else ())
         if any(not isinstance(data.get(k), (int, float)) or not math.isfinite(data[k]) for k in expected):
-            raise EvaluationFailed(f"Nonfinite/missing metric: {result}")
+            raise EvaluationFailed(f"Nonfinite/missing metric: {layout_hash}")
         if not original and data["actual_valves"] != len(positions):
             raise EvaluationFailed("Actual installed valve count mismatch")
         diameters = data.get("valve_diameters_mm")
@@ -189,7 +194,7 @@ def validate(raw):
 
 
 def prepare(config, output):
-    source_files = [Path(__file__).with_name(name) for name in ("workflow.py", "methods.py", "nsga2.py", "valve_cost.py")]
+    source_files = [Path(__file__).with_name(name) for name in ("workflow.py", "methods.py", "nsga2.py", "valve_cost.py", "cache_store.py")]
     packages = ("matplotlib", "numpy", "pymoo", "scipy", "moocore")
     versions = {}
     for package in packages:
@@ -437,7 +442,8 @@ def execute(config, output):
                                       search_directory=output / "searches" / method["id"] / str(seed),
                                       max_objective_evaluations=config["max_objective_evaluations"],
                                       valve_unit_costs=[unit_cost(c["diameter_mm"]) for c in catalog["candidates"]],
-                                      catalog_hash=manifest["catalog_sha256"], input_hash=manifest["input_sha256"])
+                                      catalog_hash=manifest["catalog_sha256"], input_hash=manifest["input_sha256"],
+                                      evaluator_hash=manifest['evaluator_sha256'],physics=config['physics'],valve_cost_model=COST_MODEL)
             if method["strategy"] == "nsga2" and "placements" in method:
                 context.initial_layouts = list(STRATEGIES["external"](context, method))
             placements = list(STRATEGIES[method["strategy"]](context, method))
@@ -449,6 +455,7 @@ def execute(config, output):
                                        objective=method.get("objective", "gamma"),
                                        objectives=["gamma", method.get("investment_objective", "n_valves")] if method["strategy"]=="nsga2" else [method.get("objective", "gamma")],
                                        workflow_proposals=proposals, generation_wall_s=elapsed,
+                                       historical_evaluations=getattr(context,'historical_evaluations',0),
                                        optimizer_cost_known=method["strategy"]!="external",
                                        optimizer_wall_s=None if method["strategy"]=="external" else getattr(context,"original_optimizer_wall_s",elapsed),
                                        replayed_completed_search=getattr(context,"search_replayed",False),
