@@ -166,13 +166,14 @@ def layout_associations(records,metrics):
     return result
 
 
-def cached_marginals(run,model,records,elite,features,max_pairs=5000):
+def cached_marginals(run,model,records,elite,features,max_pairs=5000,optimized_only=False):
     """Actual criticality labels from cached deletions only; absence is not zero."""
     context=read(run/'manifest.json')['context_sha256'];anchors={r['key'] for r in elite if r['k']>0}
-    for p in (run/'placements').glob('criticality_11_*.json'):
+    if optimized_only:anchors={key for key,row in records.items() if row['k']>0}
+    for p in ([] if optimized_only else (run/'placements').glob('criticality_11_*.json')):
         positions=read(p)['positions']
         if positions:anchors.add(encode(positions))
-    pairs=[];queries=0;nsga_queries=nsga_found=0;loss_cache={};elite_keys={r['key'] for r in elite}
+    pairs=[];queries=0;nsga_queries=nsga_found=0;loss_cache={};elite_keys=set(records) if optimized_only else {r['key'] for r in elite}
     def losses(positions):
         key=encode(positions)
         if key not in loss_cache:loss_cache[key]=model.loss_metrics(positions)
@@ -264,7 +265,7 @@ def plot_results(output,features,records,feature_assoc,folds,layout_assoc,pairs,
     save(fig,'pareto_graph_patterns')
 
 
-def study(graph,run,output,controls_per_elite=3,max_layouts=3000,max_cached_deletions=5000):
+def study(graph,run,output,controls_per_elite=3,max_layouts=3000,max_cached_deletions=5000,optimized_only=False):
     started=time.perf_counter();data=read(graph);model=GraphModel(data);run=Path(run).resolve();output=external_output(output);output.mkdir(parents=True,exist_ok=False)
     if not read(run/'analysis_status.json').get('report_valid'):raise ValueError('Validated completed NSGA-II run required')
     manifest=read(run/'manifest.json');catalog=read(run/'catalog.json')
@@ -277,6 +278,7 @@ def study(graph,run,output,controls_per_elite=3,max_layouts=3000,max_cached_dele
     timings={};tick=time.perf_counter();features=model.candidate_features()
     for row in features:row['unit_cost_eur']=unit_cost(row['diameter_mm'])
     timings['candidate_features_s']=time.perf_counter()-tick
+    if optimized_only:controls_per_elite=0
     records,elite,archives,archive_counts=cohort(run,model,controls_per_elite,max_layouts)
     print(f'Cohort: {len(records)} unique layouts; {len(elite)} best-per-K seed records',flush=True)
     tick=time.perf_counter();feature_assoc,folds=feature_associations(features,elite,records)
@@ -287,7 +289,7 @@ def study(graph,run,output,controls_per_elite=3,max_layouts=3000,max_cached_dele
         if (i+1)%50==0:print(f'Graph layout metrics: {i+1}/{len(records)}',flush=True)
     timings['layout_metrics_s']=time.perf_counter()-tick
     layout_assoc=layout_associations(records,metric_names)
-    tick=time.perf_counter();pairs,marginal_assoc,marginal_coverage=cached_marginals(run,model,records,elite,features,max_cached_deletions)
+    tick=time.perf_counter();pairs,marginal_assoc,marginal_coverage=cached_marginals(run,model,records,elite,features,max_cached_deletions,optimized_only)
     timings['cached_marginals_s']=time.perf_counter()-tick
     nsga_pairs=[p for p in pairs if p['nsga_anchor']]
     nsga_marginal_assoc=[]
@@ -316,7 +318,8 @@ def study(graph,run,output,controls_per_elite=3,max_layouts=3000,max_cached_dele
                 graph_nodes=model.n,physical_pipes=len(model.pipes),candidate_positions=len(features),sources=len(model.sources),
                 cycle_rank=len(model.pipes)-model.n+1,source_two_path_nodes=len(model.nominal_second),
                 archive_layouts_by_seed=archive_counts,unique_study_layouts=len(records),best_per_k_seed_records=len(elite),
-                controls='nearest archived equipment cost at identical K, within each seed; no arbitrary matching tolerance',
+                optimized_only=optimized_only,
+                controls='none; NSGA-II best-per-count and cost-front only' if optimized_only else 'nearest archived equipment cost at identical K, within each seed; no arbitrary matching tolerance',
                 controls_per_elite=controls_per_elite,marginal_coverage=marginal_coverage,
                 memory_guards=dict(max_layouts=max_layouts,max_cached_deletions=max_cached_deletions),
                 top_candidate_associations=top(feature_assoc,'spearman_enrichment'),
@@ -332,7 +335,7 @@ def study(graph,run,output,controls_per_elite=3,max_layouts=3000,max_cached_dele
                 katz_attenuation_fraction_of_inverse_spectral_radius=.85,
                 timings=timings,total_elapsed_s=time.perf_counter()-started,peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024,
                 versions=dict(networkx=nx.__version__,numpy=np.__version__),
-                limitations=['Exploratory evidence from one network; seed holdout is not unseen-network validation',
+                limitations=['Within-network evidence; seed holdout is not unseen-network validation',
                              'NSGA-II inclusion is optimizer preference, not causal valve importance',
                              'Marginal labels are conditional on the parent layout; missing cached deletions are not imputed',
                              'Undirected paths and common-roughness L/D^4.87 are structural proxies, not pressure/flow predictions',
@@ -348,6 +351,7 @@ def main():
     parser.add_argument('--output',required=True);parser.add_argument('--run');parser.add_argument('--selection');parser.add_argument('--controls-per-elite',type=int,default=3)
     parser.add_argument('--ranking-metric',choices=('weighted_lost_length_fraction','weighted_lost_node_fraction','weighted_lost_volume_fraction'),default='weighted_lost_length_fraction')
     parser.add_argument('--max-layouts',type=int,default=3000);parser.add_argument('--max-cached-deletions',type=int,default=5000)
+    parser.add_argument('--optimized-only',action='store_true',help='Only NSGA-II best-per-count and cost-front parent layouts; no controls or greedy parents')
     args=parser.parse_args()
     if not 0<=args.controls_per_elite<=20:parser.error('Controls must be between 0 and 20')
     if args.max_layouts<1 or args.max_cached_deletions<1:parser.error('Memory guards must be positive')
@@ -361,6 +365,6 @@ def main():
         write_json(out/'manifest.json',dict(graph_sha256=digest(args.graph),selection_sha256=digest(args.selection),ranking_metric=args.ranking_metric,new_hydraulic_solves=0))
     else:
         if not args.run:parser.error('study requires --run')
-        study(Path(args.graph),Path(args.run),Path(args.output),args.controls_per_elite,args.max_layouts,args.max_cached_deletions)
+        study(Path(args.graph),Path(args.run),Path(args.output),args.controls_per_elite,args.max_layouts,args.max_cached_deletions,args.optimized_only)
 
 if __name__=='__main__':main()

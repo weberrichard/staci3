@@ -30,6 +30,10 @@ python graph_analysis.py rank --graph /private/network_graph.json \
 
 python graph_analysis.py study --graph /private/network_graph.json \
   --run /private/completed_run --output /private/graph_study
+
+# Restrict every parent layout to NSGA-II best-per-count and cost-front results:
+python graph_analysis.py study --graph /private/network_graph.json \
+  --run /private/completed_run --output /private/nsga_only_study --optimized-only
 ```
 
 The new `graph` action returns before nominal or failure hydraulics, reporting
@@ -123,6 +127,13 @@ Cached single-valve deletions provide more direct importance labels. Missing
 deletions are not run or imputed. Coverage and an NSGA-only analysis accompany
 the pooled NSGA/greedy analysis. Effects depend on the parent layout; effects of
 the same valve in different layouts are not independent experimental replicates.
+
+With `--optimized-only`, no nearest-cost controls or greedy parent layouts are
+included. Deletion parents include both best-per-count and cost-front layouts.
+The deleted child is a counterfactual, not required to be optimal. Inclusion
+frequency and seed validation still use the best-per-count cohort, giving every
+seed/count pair the same influence. Correlations remain conditional on this
+selected optimized cohort and cached-deletion coverage is reported explicitly.
 
 SQLite is read-only with a 2 MiB page cache; graph scenarios run one at a time.
 `--max-layouts` (3000) and `--max-cached-deletions` (5000) are explicit memory

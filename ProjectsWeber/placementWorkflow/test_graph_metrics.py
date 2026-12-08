@@ -117,6 +117,9 @@ class GraphMetricTests(unittest.TestCase):
             controls=[r for r in records.values() if 'same_k_nearest_cost_control' in r['roles']]
             self.assertEqual([r['positions'] for r in controls],[[1]])
             self.assertEqual(counts[11],4)
+            optimized,_,_,_=cohort(run,model,0)
+            self.assertFalse(any('same_k_nearest_cost_control' in r['roles'] for r in optimized.values()))
+            self.assertEqual([r['positions'] for r in optimized.values()],[[0]])
 
     def test_seed_validation_learns_cost_direction_without_test_labels(self):
         features=[dict(candidate_id=i,endpoint_degree=i,unit_cost_eur=float(i+1)) for i in range(4)]
