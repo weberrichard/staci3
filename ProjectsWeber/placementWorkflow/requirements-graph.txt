@@ -1,0 +1,5 @@
+# Optional geometry-only analysis; record exact runtime versions in its manifest.
+networkx>=3.4,<4
+numpy>=2,<3
+scipy>=1.14,<2
+matplotlib>=3.9,<4

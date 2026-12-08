@@ -109,12 +109,35 @@ int main(int argc,char** argv) {
     for(auto name:{"--action","--input","--output"})if(!args.count(name))throw std::invalid_argument("Missing required argument");
     output=fs::absolute(args.at("--output"));externalOutput(output);
     const std::string action=args.at("--action"),policy=args.count("--policy")?args.at("--policy"):"junction_ends";
-    if(action!="describe" && action!="evaluate" && action!="original")throw std::invalid_argument("Unknown action");
+    if(action!="describe" && action!="graph" && action!="evaluate" && action!="original")throw std::invalid_argument("Unknown action");
     auto start=Clock::now();PlacementNetwork s(args.at("--input"));s.printLevel=0;
     const size_t originalCount=s.valveISOIndex.size();
     if(action!="original")s.redesign();
     auto candidates=action=="original"?std::vector<Candidate>{}:catalog(s,policy);
     std::ostringstream out;out<<std::setprecision(17);
+    if(action=="graph") {
+      // Geometry/source-only contract. Never export demand, elevation, roughness,
+      // pressure, head, or flow; graph inference must not depend on calibration.
+      std::set<std::string> graphNodes,sources;
+      for(int p:s.pipeIndex) {graphNodes.insert(s.designNode(s.edges[p]->startNodeIndex));graphNodes.insert(s.designNode(s.edges[p]->endNodeIndex));}
+      for(auto e:s.edges)if(e->numberNode==1 && e->status>0) {sources.insert(s.designNode(e->startNodeIndex));graphNodes.insert(s.designNode(e->startNodeIndex));}
+      for(auto e:s.edges)if(e->numberNode==2 && e->typeCode!=0 && e->typeCode!=1) {graphNodes.insert(s.designNode(e->startNodeIndex));graphNodes.insert(s.designNode(e->endNodeIndex));}
+      out<<"{\"schema_version\":1,\"status\":\"ok\",\"policy\":"<<jsonQuote(policy)<<",\"nodes\":[";
+      bool first=true;for(const auto& name:graphNodes) {if(!first)out<<',';first=false;out<<"{\"id\":"<<jsonQuote(name)<<",\"source\":"<<(sources.count(name)?"true":"false")<<'}';}
+      out<<"],\"pipes\":[";
+      first=true;for(int p:s.pipeIndex) {auto e=s.edges[p];if(!first)out<<',';first=false;
+        out<<"{\"id\":"<<jsonQuote(e->name)<<",\"start\":"<<jsonQuote(s.designNode(e->startNodeIndex))<<",\"end\":"<<jsonQuote(s.designNode(e->endNodeIndex))
+           <<",\"length_m\":"<<e->getDoubleProperty("length")<<",\"diameter_m\":"<<std::sqrt(4.*e->referenceCrossSection/M_PI)<<",\"open\":"<<(e->status>0?"true":"false")<<'}';}
+      out<<"],\"connectors\":[";first=true;
+      for(auto e:s.edges)if(e->numberNode==2 && e->typeCode!=0 && e->typeCode!=1 && s.designNode(e->startNodeIndex)!=s.designNode(e->endNodeIndex)) {
+        if(!first)out<<',';first=false;out<<"{\"start\":"<<jsonQuote(s.designNode(e->startNodeIndex))<<",\"end\":"<<jsonQuote(s.designNode(e->endNodeIndex))
+          <<",\"type_code\":"<<e->typeCode<<",\"open\":"<<(e->status>0?"true":"false")<<'}';}
+      out<<"],\"candidates\":[";
+      for(size_t id=0;id<candidates.size();++id) {auto c=candidates[id];if(id)out<<',';
+        out<<"{\"id\":"<<id<<",\"pipe\":"<<jsonQuote(s.edges[c.pipe]->name)<<",\"end\":"<<jsonQuote(c.start?"start":"end")<<",\"node\":"<<jsonQuote(s.designNode(c.node))<<'}';}
+      if(s.timings.solves!=0)throw std::runtime_error("Unexpected hydraulic solve in graph export");
+      out<<"],\"hydraulic_solves\":"<<s.timings.solves<<'}';save(output,out.str());return 0;
+    }
     if(action=="describe") {
       out<<"{\"schema_version\":1,\"status\":\"ok\",\"policy\":"<<jsonQuote(policy)
          <<",\"original_iso_count\":"<<originalCount<<",\"base_iso_count\":"<<s.valveISOIndex.size()
