@@ -14,4 +14,6 @@ $(BUILD)/valveEvaluator.o: valveEvaluator.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/valveEvaluator: $(OBJECTS)
 	$(CXX) $(CXXFLAGS) $^ -o $@
+$(BUILD)/topologyGreedy: topologyGreedy.cpp | $(BUILD)
+	$(CXX) -O3 -DNDEBUG -std=c++17 $(EXTRA) $< -o $@
 -include $(OBJECTS:.o=.d)

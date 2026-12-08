@@ -140,6 +140,45 @@ SQLite is read-only with a 2 MiB page cache; graph scenarios run one at a time.
 guards. Exceeding them raises an error rather than silently subsampling.
 Runtime, RSS, versions, source hashes and input identities are recorded.
 
+## Graph-only placement by agglomerative removal
+
+`topology_design.py` and the standalone C++17 `topologyGreedy` program generate
+new placements without hydraulic labels. Start with a valve at every physical
+pipe end. An installed valve separates two isolation segments; removing it
+contracts those segments. At each step choose the removal with the smallest
+next `weighted_lost_length_fraction`. Exact score ties use canonical candidate
+order; changes within absolute 1e-14 of the current score are numerical zero.
+No demands or fitted centrality coefficients enter selection. Diameter is not
+used to select placements; it is used only for the existing equipment cost.
+
+The objective is `sum_s (L_s/L_total)*(L_lost_after_s/L_total)`. All pipe
+lengths and source locations are retained, and no small-demand threshold is
+introduced. Zero-length junction vertices are mathematical connectors, not an
+assumption that a physical junction has zero demand. Multiple sources and
+parallel pipes remain distinct. A weighted articulation traversal of the
+contracted segment multigraph computes the same score as explicit graph
+failure scenarios, in O(V+E) per candidate trial. RAM is O(V+E); no sequence of
+full graph snapshots is retained. The initial candidate space is all pipe ends;
+this is a greedy heuristic, not a proof of global optimality at each count.
+
+```bash
+make BUILD=/external/build /external/build/topologyGreedy
+python topology_design.py --graph /private/network_graph.json \
+  --binary /external/build/topologyGreedy --budgets 0 5 10 15 20 \
+  --output /private/graph_design
+
+TOPOLOGY_GREEDY=/external/build/topologyGreedy python -m unittest test_topology_design
+```
+
+The wrapper independently checks selected scores with the original Python graph
+scenarios. Freeze selected placements before evaluating them with the common
+full hydraulic evaluator; hydraulic results do not feed back into selection.
+Keep raw graph text, placements and deletion traces on the private server.
+`compare.py --topology-run /private/network_design` accepts a validated aggregate
+report and table, checks input/catalog/evaluator/cost identity, and overlays the
+new method. In cost plots only nondominated evaluated new-method points are
+joined; count plots show every evaluated requested count.
+
 ## Scientific starting points
 
 The definitions above follow the Literature discussion. Related sources:
