@@ -1,4 +1,4 @@
-"""Bounded binary NSGA-II. Physics stays in the common isolated evaluator.
+"""Bounded binary NSGA-II with typed hydraulic or graph-only caller objectives.
 
 Only the current population/offspring live in RAM. The complete finite archive
 and best-per-count records live in SQLite, never in pymoo's generation history.
@@ -24,7 +24,7 @@ CONVERGENCE_DEFAULTS = {"window_generations": 50, "min_generations": 200,
                         "monotonic_atol": 1e-5, "monotonic_rtol": 5e-3}
 
 
-def settings(options, budgets=None, candidate_count=None, cap=None):
+def settings(options, budgets=None, candidate_count=None, cap=None, score_objective='gamma'):
     values = {key: options.get(key, default) for key, default in DEFAULTS.items()}
     for key in ("population_size", "generations"):
         if type(values[key]) is not int or values[key] < (4 if key == "population_size" else 1):
@@ -35,8 +35,8 @@ def settings(options, budgets=None, candidate_count=None, cap=None):
             continue
         if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
             raise ValueError(f"NSGA-II {key} must be between zero and one")
-    if options.get("objective", "gamma") != "gamma":
-        raise ValueError("NSGA-II uses full hydraulic gamma; surrogates are not interchangeable")
+    if score_objective not in ('gamma','graph_length_score') or options.get('objective','gamma')!=score_objective:
+        raise ValueError('NSGA-II score objective must match its evaluator contract')
     if values["investment_objective"] not in ("n_valves", "valve_cost_eur"):
         raise ValueError("NSGA-II investment_objective must be n_valves or valve_cost_eur")
     if values["max_time_s"] is not None and (type(values["max_time_s"]) not in (int, float)
@@ -80,9 +80,10 @@ def settings(options, budgets=None, candidate_count=None, cap=None):
 
 class CountConvergence:
     """Bounded history of actual archive minima; never smooths the count curve."""
-    def __init__(self,budgets,options):
+    def __init__(self,budgets,options,score_name='gamma'):
         self.budgets=list(budgets)
         self.options=options
+        self.score_name=score_name
         self.history=deque(maxlen=options["window_generations"]+1)
 
     def update(self,generation,scores):
@@ -108,7 +109,7 @@ class CountConvergence:
         return dict(complete_count_coverage=True,stable=stable,monotonic=not bad,
                     converged=stable and not bad and generation>=options["min_generations"],
                     history_generations=len(self.history),window_generations=options["window_generations"],
-                    max_count_gamma_change=max(changes,default=None),
+                    **{f'max_count_{self.score_name}_change':max(changes,default=None)},
                     max_change_tolerance_ratio=(max(ratios) if ratios and None not in ratios else None),
                     max_upward_gamma_step=max(jumps,default=0.),nonmonotonic_counts=bad)
 
@@ -119,7 +120,9 @@ class Archive:
     Fresh searches reset it; explicit resume preserves the evaluated archive and
     structured population checkpoint. No optimizer/solver pickle is loaded.
 """
-    def __init__(self, path, resume=False):
+    def __init__(self, path, resume=False, score_name='gamma'):
+        if score_name not in ('gamma','graph_length_score'):raise ValueError('Unknown archive score')
+        self.score_name=score_name
         self.db = sqlite3.connect(path)
         self.db.execute("PRAGMA cache_size=-2048")
         self.db.execute("PRAGMA temp_store=FILE")
@@ -127,6 +130,8 @@ class Archive:
             DROP TABLE IF EXISTS layouts;
             DROP TABLE IF EXISTS best;
             DROP TABLE IF EXISTS checkpoint;
+            DROP TABLE IF EXISTS objective_metadata;
+            DROP TABLE IF EXISTS graph_cost_front;
         """)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS layouts (positions TEXT PRIMARY KEY, k INTEGER, gamma REAL, valve_cost_eur REAL);
@@ -135,6 +140,27 @@ class Archive:
             CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY,payload BLOB);
         """)
         self.db.commit()
+        self.db.execute('CREATE TABLE IF NOT EXISTS objective_metadata(name TEXT PRIMARY KEY,value TEXT)')
+        previous=self.db.execute("SELECT value FROM objective_metadata WHERE name='score_objective'").fetchone()
+        if (previous and previous[0]!=score_name) or (resume and previous is None and score_name!='gamma'):
+            self.db.close();raise ValueError('Archive score objective mismatch')
+        self.db.execute("INSERT OR REPLACE INTO objective_metadata VALUES('score_objective',?)",(score_name,));self.db.commit()
+        if score_name=='graph_length_score':
+            exists=self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='graph_cost_front'").fetchone()
+            self.db.execute('CREATE TABLE IF NOT EXISTS graph_cost_front(positions TEXT PRIMARY KEY,k INTEGER,score REAL,cost REAL UNIQUE)')
+            if not exists:
+                for positions,k,score,cost in self.db.execute('SELECT positions,k,gamma,valve_cost_eur FROM layouts ORDER BY valve_cost_eur,gamma,positions'):
+                    self._graph_front_add(positions,k,score,cost)
+            self.db.commit()
+
+    def _graph_front_add(self,positions,k,score,cost):
+        previous=self.db.execute('SELECT score,cost,positions FROM graph_cost_front WHERE cost<=? ORDER BY cost DESC LIMIT 1',(cost,)).fetchone()
+        if previous and previous[0]<=score:
+            if previous[0]==score and previous[1]==cost and positions<previous[2]:
+                self.db.execute('UPDATE graph_cost_front SET positions=?,k=? WHERE cost=?',(positions,k,cost))
+            return
+        self.db.execute('DELETE FROM graph_cost_front WHERE cost>=? AND score>=?',(cost,score))
+        self.db.execute('INSERT INTO graph_cost_front VALUES(?,?,?,?)',(positions,k,score,cost))
 
     def add(self, positions, gamma, cost=0.):
         if not math.isfinite(gamma):
@@ -146,6 +172,7 @@ class Archive:
             SET gamma=excluded.gamma, positions=excluded.positions, valve_cost_eur=excluded.valve_cost_eur
             WHERE excluded.gamma < best.gamma
                OR (excluded.gamma = best.gamma AND excluded.positions < best.positions)""", (k, gamma, encoded, cost))
+        if self.score_name=='graph_length_score':self._graph_front_add(encoded,k,gamma,cost)
 
     def finish_generation(self):
         self.db.commit()
@@ -154,10 +181,15 @@ class Archive:
         for k in budgets:
             row = self.db.execute("SELECT positions FROM best WHERE k=?", (k,)).fetchone()
             if row is None:
-                raise RuntimeError(f"NSGA-II has no successful full hydraulic evaluation for K={k}")
+                description='full hydraulic' if self.score_name=='gamma' else self.score_name
+                raise RuntimeError(f"NSGA-II has no successful {description} evaluation for K={k}")
             yield k, json.loads(row[0])
 
     def front(self, objective="n_valves"):
+        if objective=='valve_cost_eur' and self.score_name=='graph_length_score':
+            for k,score,positions,cost in self.db.execute('SELECT k,score,positions,cost FROM graph_cost_front ORDER BY cost'):
+                yield dict(n_valves=k,graph_length_score=score,valve_cost_eur=cost,positions=json.loads(positions))
+            return
         if objective == "valve_cost_eur":
             query = "SELECT k,gamma,positions,valve_cost_eur FROM layouts ORDER BY valve_cost_eur,gamma,positions"
         elif objective == "n_valves":
@@ -167,7 +199,7 @@ class Archive:
         best_gamma = math.inf
         for k, gamma, positions, cost in self.db.execute(query):
             if gamma < best_gamma:
-                yield {"n_valves": k, "gamma": gamma, "valve_cost_eur": cost,
+                yield {"n_valves": k, self.score_name: gamma, "valve_cost_eur": cost,
                        "positions": json.loads(positions)}
                 best_gamma = gamma
 
@@ -177,7 +209,7 @@ class Archive:
         area, previous_gamma = 0., 1.05
         for row in self.front(objective):
             x = row[objective] / scale
-            gamma = min(1., max(0., row["gamma"]))
+            gamma = min(1., max(0., row[self.score_name]))
             area += max(0., 1.05-x) * (previous_gamma-gamma)
             previous_gamma = gamma
         return area
@@ -215,7 +247,8 @@ def nsga2_placements(context, options):
 
     budgets = context.budgets
     size = len(context.catalog["candidates"])
-    values = settings(options, budgets, size, context.max_objective_evaluations)
+    score_objective=getattr(context,'score_objective','gamma')
+    values = settings(options, budgets, size, context.max_objective_evaluations,score_objective)
     investment = values["investment_objective"]
     scale = (math.fsum(sorted(context.valve_unit_costs, reverse=True)[:max(budgets)])
              if investment == "valve_cost_eur" else max(budgets))
@@ -224,7 +257,7 @@ def nsga2_placements(context, options):
     status_path=directory/"optimizer_status.json"
     if getattr(context,"reuse_completed_search",False) and status_path.exists():
         status=json.loads(status_path.read_text())
-        if status["investment_objective"] != investment:
+        if status["investment_objective"] != investment or status.get('score_objective','gamma')!=score_objective:
             raise ValueError("Completed optimizer objective changed")
         db=sqlite3.connect((directory/"archive.sqlite3").resolve().as_uri()+"?mode=ro",uri=True)
         try:
@@ -260,7 +293,7 @@ def nsga2_placements(context, options):
             try: original.backup(target)
             finally: target.close()
     resuming=source is not None and (directory/'archive.sqlite3').exists()
-    archive = Archive(directory / "archive.sqlite3",resume=resuming)
+    archive = Archive(directory / "archive.sqlite3",resume=resuming,score_name=score_objective)
     if resuming and archive.db.execute('SELECT COUNT(*) FROM best').fetchone()[0]<len(budgets):
         resuming=False  # retain partial scores, but initialize missing counts safely
     fallback_rng = np.random.default_rng(context.seed)
@@ -271,7 +304,7 @@ def nsga2_placements(context, options):
     historical_evaluations=0; historical_wall_s=0.; resume_kind=None
     resumed_from_generation=0
 
-    monitor=CountConvergence(budgets,values["convergence"]) if values["convergence"] is not None else None
+    monitor=CountConvergence(budgets,values["convergence"],score_objective) if values["convergence"] is not None else None
     last_diagnostics=None
     completed_generations=0
 
@@ -361,10 +394,11 @@ def nsga2_placements(context, options):
             scores = np.empty((len(X), 2), dtype=float)
             failed = np.zeros((len(X), 1))
             workers = getattr(context, "evaluation_workers", 1)
-            for start in range(0, len(X), workers):
-                layouts = [np.flatnonzero(row).tolist() for row in X[start:start+workers]]
-                gammas = (context.fitness_many(layouts, "gamma") if hasattr(context, "fitness_many")
-                          else [context.fitness(p, "gamma") for p in layouts])
+            batch_size=getattr(context,'evaluation_batch_size',workers)
+            for start in range(0, len(X), batch_size):
+                layouts = [np.flatnonzero(row).tolist() for row in X[start:start+batch_size]]
+                gammas = (context.fitness_many(layouts, score_objective) if hasattr(context, "fitness_many")
+                          else [context.fitness(p, score_objective) for p in layouts])
                 for offset, (positions, gamma) in enumerate(zip(layouts, gammas)):
                     i = start+offset
                     # Failed solves are infeasible, never a zero/better gamma.
@@ -407,6 +441,7 @@ def nsga2_placements(context, options):
                                          "rss_bytes": rss, "history_snapshots": len(algorithm.history),
                                          "population_size": len(algorithm.pop),
                                          "investment_objective": investment,
+                                         "score_objective":score_objective,
                                          "elapsed_s":elapsed,
                                          "session_elapsed_s":session_elapsed,
                                          "count_convergence":last_diagnostics,
@@ -439,7 +474,7 @@ def nsga2_placements(context, options):
                     chosen[positions]=(gamma,cost)
                 for row in archive.front(investment):
                     if len(chosen)>=values['population_size']: break
-                    chosen[json.dumps(row['positions'],separators=(',',':'))]=(row['gamma'],row['valve_cost_eur'])
+                    chosen[json.dumps(row['positions'],separators=(',',':'))]=(row[score_objective],row['valve_cost_eur'])
                 for positions,gamma,cost in archive.db.execute('SELECT positions,gamma,valve_cost_eur FROM layouts ORDER BY rowid DESC LIMIT ?',(values['population_size'],)):
                     if len(chosen)>=values['population_size']: break
                     chosen.setdefault(positions,(gamma,cost))
@@ -492,6 +527,7 @@ def nsga2_placements(context, options):
         archive.export_front(directory / "pareto_front.jsonl", investment)
         (directory / "optimizer_status.json").write_text(json.dumps({
             "investment_objective": investment, "evaluations": fitness_calls,
+            "score_objective":score_objective,
             "historical_evaluations":historical_evaluations,"resume_kind":resume_kind,
             "resumed_from_generation":resumed_from_generation,
             "historical_wall_s":historical_wall_s,

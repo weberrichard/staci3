@@ -4,6 +4,11 @@ Geometry/source-only valve metrics, layout assessment, and cached NSGA-II
 validation are documented in [GRAPH_METRICS.md](GRAPH_METRICS.md). The graph
 commands do not run hydraulics or read calibration attributes for prediction.
 
+`graph_nsga2.py` provides a separate geometry-only NSGA-II search for G_L and
+equipment cost, with OpenMP layout scoring and exact checkpoints. See
+[GRAPH_METRICS.md](GRAPH_METRICS.md#geometry-only-nsga-ii). Its graph front is
+not a full-hydraulic vulnerability front; final hydraulic evaluation is separate.
+
 This is the experiment workflow, with a binary NSGA-II optimizer and bounded smoke-test methods. It is not a completed optimizer comparison or a reproduction of every old method. Real network inputs, catalogs, placements, caches, logs, and raw results must remain outside Git on whserver. Completed aggregate PNG/SVG figures may also be copied to the owner's laptop `iso_valves/figures` directory; never copy an entire private run directory into a publication checkout. Both the Python coordinator and C++ evaluator reject output paths inside a Git worktree, including symlinks into one.
 
 ```mermaid

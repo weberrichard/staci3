@@ -78,8 +78,15 @@ class DetachedCampaignTests(unittest.TestCase):
                     self.assertEqual(searches[f'criticality:{seed}']['executed'],0)
                     status=json.loads((run/f'searches/nsga2/{seed}/optimizer_status.json').read_text())
                     self.assertEqual(status['termination'],'time_limit')
-                    self.assertGreater(status['generations_completed'],1)
-                    self.assertEqual(status['resume_kind'],'legacy_archive_recovery')
+                    if seed==11:
+                        previous=json.loads((baseline/'searches/nsga2/11/optimizer_status.json').read_text())
+                        self.assertEqual(status['resume_kind'],'exact_population_and_rng')
+                        self.assertEqual(status['resumed_from_generation'],previous['generations_completed'])
+                        self.assertGreater(status['generations_completed'],previous['generations_completed'])
+                    else:
+                        self.assertIsNone(status['resume_kind'])
+                        self.assertEqual(status['resumed_from_generation'],0)
+                        self.assertEqual(status['generations_completed'],1)
                     self.assertEqual(status['time_limit_policy'],'finish_current_generation')
                 summary=json.loads((run/'analysis_summary.json').read_text())
                 self.assertEqual(summary['greedy_validated_steps'],8)

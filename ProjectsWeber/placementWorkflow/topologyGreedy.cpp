@@ -77,6 +77,7 @@ void snapshot(const Graph& input,const std::vector<char>& active,const fs::path&
     for(const Edge& e:input.edges)if(active[e.id]){if(!first)f<<',';f<<e.id;first=false;}
     f<<"]}\n";
 }
+#ifndef TOPOLOGY_LIBRARY
 int main(int argc,char** argv){try{
     if(argc<4)throw std::runtime_error("Usage: topologyGreedy score GRAPH SELECTION | design GRAPH OUTPUT BUDGET...");
     std::string action=argv[1];Graph input=readGraph(argv[2]);DSU dsu(input.mass.size());std::vector<char> active(input.edges.size(),1);
@@ -115,3 +116,4 @@ int main(int argc,char** argv){try{
     std::ofstream status(out/"status.json");status<<std::setprecision(17)<<"{\"status\":\"complete\",\"candidate_trials\":"<<trials<<",\"elapsed_s\":"<<seconds<<",\"hydraulic_solves\":0,\"start_count\":"<<input.edges.size()<<",\"selected_layouts\":"<<budgets.size()<<"}\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+#endif

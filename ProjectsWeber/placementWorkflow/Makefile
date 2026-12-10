@@ -16,4 +16,6 @@ $(BUILD)/valveEvaluator: $(OBJECTS)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 $(BUILD)/topologyGreedy: topologyGreedy.cpp | $(BUILD)
 	$(CXX) -O3 -DNDEBUG -std=c++17 $(EXTRA) $< -o $@
+$(BUILD)/libtopologyScore.so: topologyScore.cpp topologyGreedy.cpp | $(BUILD)
+	g++ -O3 -DNDEBUG -std=c++17 -fPIC -shared -fopenmp $(EXTRA) topologyScore.cpp -o $@
 -include $(OBJECTS:.o=.d)

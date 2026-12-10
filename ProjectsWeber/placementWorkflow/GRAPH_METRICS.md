@@ -179,6 +179,69 @@ report and table, checks input/catalog/evaluator/cost identity, and overlays the
 new method. In cost plots only nondominated evaluated new-method points are
 joined; count plots show every evaluated requested count.
 
+## Geometry-only NSGA-II
+
+`graph_nsga2.py` uses the same sampling, crossover, relocation/mutation, repair,
+duplicate removal and generation-boundary checkpoints as the hydraulic NSGA-II.
+It minimizes `graph_length_score` (G_L) and the existing equipment-cost function.
+Only the strict graph JSON is accepted; no INP, demand, pressure, roughness,
+hydraulic solver, hydraulic labels or N-rule warm start is loaded. Supply the
+same candidate universe, count range, seeds, initial population policy and search
+parameters when comparing information requirements. Existing historical hydraulic
+runs with a different warm-start policy are not controlled matched experiments.
+
+```bash
+make BUILD=/external/build /external/build/libtopologyScore.so
+python graph_nsga2.py --graph /private/network_graph.json \
+  --library /external/build/libtopologyScore.so --output /private/graph_nsga_smoke \
+  --max-valves 314 --population 512 --generations 8 --max-seconds 5 \
+  --workers 4 --seeds 11
+```
+
+This example is a bounded engineering smoke test, not a convergence run. The
+count range is every integer from 0 to `max-valves`; it is a budget constraint,
+not an N-layout starting configuration. Population must cover every requested
+count; the existing population × candidate-count memory guard remains active.
+
+The OpenMP library `topologyScore.cpp` evaluates independent complete layouts
+in parallel. `ctypes.CDLL` releases Python's GIL; all native worker scratch is
+private. Score batches contain at most 4096 layouts and two million selected
+candidate entries. The immutable input graph is loaded once. SQLite/cache,
+NSGA-II selection and checkpoint writes stay in the controlling thread.
+The complete archive and score cache live on disk with bounded SQLite page
+caches. A separate exact two-objective front is maintained incrementally for
+graph searches so each hypervolume calculation need not rescan all history.
+
+Exported fronts contain **`graph_length_score`, not `gamma`**. For backwards
+compatibility the shared SQLite schema retains its internal `gamma` column as
+the generic first-objective slot; `objective_metadata` identifies its meaning
+and refuses graph/hydraulic archive mixing. Never treat this internal graph
+column as a full hydraulic vulnerability. A final full hydraulic assessment
+must be a separate stage after freezing the chosen placements.
+
+Use `--resume-run /private/earlier_graph_run` with a **new output directory**
+and a larger total generation limit to continue population and RNG state exactly.
+Input, candidates, library, objective, costs, algorithm parameters, source hashes
+and software versions are checked. Workers and time limits may change. The
+generation target is cumulative; `--max-seconds` is a fresh per-seed session
+limit and the active generation is finished before stopping. Seeds execute
+sequentially within one command; layout evaluation uses `--workers` threads.
+Changed code/model contracts require a separately reviewed migration or a fresh
+search. Runs do not retain all populations, and they stop at low disk space.
+
+```bash
+TOPOLOGY_SCORE_LIBRARY=/external/build/libtopologyScore.so \
+  python -m unittest test_graph_nsga2
+python benchmark_graph_score.py --graph /private/network_graph.json \
+  --library /external/build/libtopologyScore.so --output /private/graph_benchmark \
+  --max-valves 314 --samples 2048 --repeats 3 --workers 1 2 4 8
+```
+
+The benchmark excludes NSGA-II, archive and checkpoint costs. Measure short
+complete optimizer runs too; once graph scoring is fast, parallel objective
+speedup need not translate to end-to-end search speedup. Runtime extrapolations
+do not establish convergence.
+
 ## Scientific starting points
 
 The definitions above follow the Literature discussion. Related sources:
