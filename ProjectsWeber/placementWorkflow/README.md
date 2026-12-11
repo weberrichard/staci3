@@ -317,6 +317,54 @@ concurrently. The Windows wrapper accepts `-Network 6 -MaxHours 8 -Workers 4` or
 `-MaxHoursPerSeed` override remains available, but network-wide `-MaxHours` is the
 recommended parameter. Both commands detach and retain laptop figure collection.
 
+## Hydraulic warm start from evaluated graph designs
+
+`hydraulic_seeded.py` starts a fresh hydraulic NSGA-II search from the union of
+the previous hydraulic archive's best-per-count solutions and cost front, and
+the independently hydraulically assessed length/demand graph designs. Selection
+uses actual full hydraulic gamma, never either graph score. The complete finite
+imported archive is preserved even if some points do not fit in the population.
+The initial population spans the combined cost front and count minima, reserving
+10% of slots for random exploration. This is a new search, not continuation of
+a graph objective's generation counter or RNG state.
+
+All reused full evaluations are checked against input, evaluator, catalog,
+physics and equipment costs, plus cached selection identities, checksums and
+frozen graph-cohort hashes. Only matching cached results are reused. The import
+is bounded to 10000 layouts / 2000000 selected candidate entries. Populations
+and solver subprocess batches remain bounded; no generation history is kept.
+
+```bash
+python hydraulic_seeded.py plan --output /private/check \
+  --baseline /private/previous_hydraulic_run \
+  --graph-run /private/length_graph_run --graph-run /private/demand_graph_run
+python hydraulic_seeded.py launch --output /private/new_hydraulic_run \
+  --baseline /private/previous_hydraulic_run \
+  --graph-run /private/length_graph_run --graph-run /private/demand_graph_run \
+  --max-hours 8 --workers 4 --seed 11
+python hydraulic_seeded.py status --output /private/new_hydraulic_run
+```
+
+`plan` imports and checks the start without running the optimization or any
+hydraulic solves. `launch` freezes its code and detaches the server process from
+SSH. The configured time allowance applies to optimization, after preparation;
+the active generation is finished before stopping. The existing per-count
+stability / tolerant monotonicity stop remains enabled; `--no-convergence`
+disables it for a time/generation-limited run. None proves global optimality.
+The seed, population and generation limits default to 11, 512 and 100000.
+
+Use the same source arguments and `--resume-root /private/stopped_hydraulic_run`
+with a new output directory to continue a seeded hydraulic population and RNG
+checkpoint exactly. The generation target is cumulative, while `--max-hours`
+grants a fresh session allowance. A stopped time-limited run is resumable.
+Code/seed/population contracts must match. Additional legacy hydraulic runs may
+be supplied with repeated `--hydraulic-run` arguments for a fresh warm start.
+
+Run outputs and topology-bearing caches remain outside Git on the private
+server. Only whitelisted scalar CSV reports and PNG/SVG/PDF figures are eligible
+for laptop collection. Test with `python -m unittest test_hydraulic_seeded`,
+setting `PLACEMENT_EVALUATOR` for the short synthetic hydraulic integration test.
+
 The graph-only optimizer also accepts an optional private base-demand sidecar:
 `graph_nsga2.py --demands /private/network_demands.json`. This minimizes
 length-weighted disconnected demand and equipment cost, with no hydraulic

@@ -1,5 +1,6 @@
 """Synthetic-only tests for topology/source metrics and archive comparisons."""
 import copy
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -107,11 +108,12 @@ class GraphMetricTests(unittest.TestCase):
         model=GraphModel(fixture([('A','B'),('B','C')]))
         with tempfile.TemporaryDirectory() as name:
             run=Path(name);search=run/'searches/nsga2/11';search.mkdir(parents=True)
-            with sqlite3.connect(search/'archive.sqlite3') as db:
+            with closing(sqlite3.connect(search/'archive.sqlite3')) as db:
                 db.execute('CREATE TABLE layouts(positions TEXT PRIMARY KEY,k INTEGER,gamma REAL,valve_cost_eur REAL)')
                 db.execute('CREATE TABLE best(k INTEGER PRIMARY KEY,positions TEXT,gamma REAL,valve_cost_eur REAL)')
                 db.executemany('INSERT INTO layouts VALUES(?,?,?,?)',[('[0]',1,.2,100.),('[1]',1,.3,101.),('[2]',1,.4,500.),('[0,1]',2,.1,100.)])
                 db.execute("INSERT INTO best VALUES(1,'[0]',.2,100.)")
+                db.commit()
             (search/'pareto_front.jsonl').write_text(json.dumps(dict(positions=[0],gamma=.2,valve_cost_eur=100))+'\n')
             records,elite,archives,counts=cohort(run,model,1)
             controls=[r for r in records.values() if 'same_k_nearest_cost_control' in r['roles']]

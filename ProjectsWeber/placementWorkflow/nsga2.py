@@ -249,6 +249,30 @@ def nsga2_placements(context, options):
     size = len(context.catalog["candidates"])
     score_objective=getattr(context,'score_objective','gamma')
     values = settings(options, budgets, size, context.max_objective_evaluations,score_objective)
+    # Optional evaluated warm archive and diverse population supplied by a caller
+    # that has checked the physical provenance. Never interpret graph scores as gamma.
+    initial_population=getattr(context,'initial_population',[])
+    initial_evaluations=getattr(context,'initial_evaluations',[])
+    if not isinstance(initial_population,list) or len(initial_population)>values['population_size']:
+        raise ValueError('Bounded initial population required')
+    if not isinstance(initial_evaluations,list) or len(initial_evaluations)>10000:
+        raise ValueError('Bounded evaluated warm archive required')
+    if sum(len(r.get('positions',[])) for r in initial_evaluations)>2000000:
+        raise ValueError('Warm archive exceeds bounded candidate storage')
+    def checked_positions(p):
+        if (not isinstance(p,list) or p!=sorted(set(p)) or len(p) not in budgets
+                or any(type(i) is not int or not 0<=i<size for i in p)):
+            raise ValueError('Invalid warm-start chromosome')
+    for p in initial_population:checked_positions(p)
+    if len({tuple(p) for p in initial_population})!=len(initial_population):
+        raise ValueError('Duplicate initial population chromosome')
+    for row in initial_evaluations:
+        if row.get('score_objective')!=score_objective:raise ValueError('Warm archive objective mismatch')
+        checked_positions(row['positions']);g=row['score'];c=row['valve_cost_eur']
+        if (type(g) not in (int,float) or not math.isfinite(g) or not 0<=g<=1
+                or type(c) not in (int,float) or not math.isfinite(c)
+                or not math.isclose(c,math.fsum(context.valve_unit_costs[i] for i in row['positions']),rel_tol=1e-12,abs_tol=1e-5)):
+            raise ValueError('Invalid warm archive score/cost')
     investment = values["investment_objective"]
     scale = (math.fsum(sorted(context.valve_unit_costs, reverse=True)[:max(budgets)])
              if investment == "valve_cost_eur" else max(budgets))
@@ -294,6 +318,9 @@ def nsga2_placements(context, options):
             finally: target.close()
     resuming=source is not None and (directory/'archive.sqlite3').exists()
     archive = Archive(directory / "archive.sqlite3",resume=resuming,score_name=score_objective)
+    if not resuming:
+        for row in initial_evaluations:archive.add(row['positions'],row['score'],row['valve_cost_eur'])
+        archive.finish_generation()
     if resuming and archive.db.execute('SELECT COUNT(*) FROM best').fetchone()[0]<len(budgets):
         resuming=False  # retain partial scores, but initialize missing counts safely
     fallback_rng = np.random.default_rng(context.seed)
@@ -333,6 +360,10 @@ def nsga2_placements(context, options):
             rng = random_state if random_state is not None else fallback_rng
             population = np.zeros((n_samples, size), dtype=bool)
             for i, row in enumerate(population):
+                if initial_population:
+                    if i<len(initial_population):row[initial_population[i]]=True
+                    else:row[rng.choice(size,size=int(rng.choice(budgets)),replace=False)]=True
+                    continue
                 # Guarantee that even a one-generation smoke covers every K.
                 k = budgets[i] if i < len(budgets) else int(rng.choice(budgets))
                 if i < len(budgets) and k in warm:
@@ -535,6 +566,7 @@ def nsga2_placements(context, options):
             "generations_completed": completed_generations,
             "wall_s": time.monotonic()-started, "history_snapshots": len(algorithm.history),
             "warm_start_count": len(warm), "relocation_probability": values["relocation_probability"],
+            "warm_population_count":len(initial_population),"initial_archive_layouts":len(initial_evaluations),
             "hypervolume_investment_scale": scale,
             "final_normalized_hypervolume": archive.hypervolume(investment, scale),
             "time_limit_policy":"finish_current_generation",
