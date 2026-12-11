@@ -19,7 +19,7 @@ struct DSU {
     int root(int a){while(a!=p[a]){p[a]=p[p[a]];a=p[a];}return a;}
     void join(int a,int b){a=root(a);b=root(b);if(a!=b)p[b]=a;}
 };
-struct Graph {std::vector<double> mass;std::vector<int> source;std::vector<Edge> edges;};
+struct Graph {std::vector<double> mass,demand;std::vector<int> source;std::vector<Edge> edges;};
 Graph readGraph(const fs::path& path){
     std::ifstream in(path);int n,m;
     if(!(in>>n>>m)||n<2||n>2000000||m<1||m>4000000)throw std::runtime_error("Invalid graph size");
@@ -34,8 +34,8 @@ Graph readGraph(const fs::path& path){
     std::string extra;if(in>>extra)throw std::runtime_error("Unexpected graph fields");return g;
 }
 Graph compact(const Graph& input,DSU& dsu,const std::vector<char>& active){
-    Graph g;std::vector<int> index(input.mass.size(),-1);
-    for(int i=0;i<(int)input.mass.size();++i){int r=dsu.root(i);if(index[r]<0){index[r]=g.mass.size();g.mass.push_back(0);g.source.push_back(0);}int v=index[r];g.mass[v]+=input.mass[i];g.source[v]|=input.source[i];}
+    Graph g;std::vector<int> index(input.mass.size(),-1);bool hasDemand=!input.demand.empty();
+    for(int i=0;i<(int)input.mass.size();++i){int r=dsu.root(i);if(index[r]<0){index[r]=g.mass.size();g.mass.push_back(0);g.source.push_back(0);if(hasDemand)g.demand.push_back(0);}int v=index[r];g.mass[v]+=input.mass[i];g.source[v]|=input.source[i];if(hasDemand)g.demand[v]+=input.demand[i];}
     for(const Edge& e:input.edges)if(active[e.id])g.edges.push_back({e.id,index[dsu.root(e.a)],index[dsu.root(e.b)]});
     return g;
 }
@@ -44,7 +44,8 @@ Graph compact(const Graph& input,DSU& dsu,const std::vector<char>& active){
 double score(const Graph& g,int mergeA=-1,int mergeB=-1){
     int n=g.mass.size(),super=n;auto map=[&](int a){return a==mergeB?mergeA:a;};
     std::vector<double> mass=g.mass;
-    if(mergeA>=0&&mergeA!=mergeB){mass[mergeA]+=mass[mergeB];mass[mergeB]=0;}
+    std::vector<double> consequence=g.demand.empty()?g.mass:g.demand;
+    if(mergeA>=0&&mergeA!=mergeB){mass[mergeA]+=mass[mergeB];mass[mergeB]=0;consequence[mergeA]+=consequence[mergeB];consequence[mergeB]=0;}
     std::vector<int> a,b,degree(n+1,0);a.reserve(g.edges.size()+n);b.reserve(g.edges.size()+n);
     auto add=[&](int u,int v){if(u==v)return;a.push_back(u);b.push_back(v);++degree[u];++degree[v];};
     for(const Edge& e:g.edges)add(map(e.a),map(e.b));
@@ -54,7 +55,7 @@ double score(const Graph& g,int mergeA=-1,int mergeB=-1){
     std::vector<int> to(offset.back()),edgeId(offset.back()),cursor=offset;
     for(int i=0;i<(int)a.size();++i){int j=cursor[a[i]]++;to[j]=b[i];edgeId[j]=i;j=cursor[b[i]]++;to[j]=a[i];edgeId[j]=i;}
     std::vector<int> tin(n+1,-1),low(n+1),parent(n+1,-1),parentEdge(n+1,-1),next=offset,stack;
-    std::vector<double> subtree=mass,lost=mass;subtree.push_back(0);lost.push_back(0);
+    std::vector<double> subtree=consequence,lost=consequence;subtree.push_back(0);lost.push_back(0);
     tin[super]=low[super]=0;int clock=1;stack.push_back(super);
     while(!stack.empty()){
         int u=stack.back();
@@ -68,7 +69,7 @@ double score(const Graph& g,int mergeA=-1,int mergeB=-1){
         else low[u]=std::min(low[u],tin[v]);
     }
     long double result=0;
-    for(int i=0;i<n;++i){if(tin[i]<0&&mass[i]>1e-14)throw std::runtime_error("Nominal source-disconnected positive-length segment");result+=(long double)mass[i]*lost[i];}
+    for(int i=0;i<n;++i){if(tin[i]<0&&(mass[i]>0.||consequence[i]>0.))throw std::runtime_error("Nominal source-disconnected positive-weight segment");result+=(long double)mass[i]*lost[i];}
     return (double)result;
 }
 void snapshot(const Graph& input,const std::vector<char>& active,const fs::path& out,int k,double value){

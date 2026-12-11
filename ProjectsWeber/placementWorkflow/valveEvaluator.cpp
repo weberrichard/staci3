@@ -109,12 +109,28 @@ int main(int argc,char** argv) {
     for(auto name:{"--action","--input","--output"})if(!args.count(name))throw std::invalid_argument("Missing required argument");
     output=fs::absolute(args.at("--output"));externalOutput(output);
     const std::string action=args.at("--action"),policy=args.count("--policy")?args.at("--policy"):"junction_ends";
-    if(action!="describe" && action!="graph" && action!="evaluate" && action!="original")throw std::invalid_argument("Unknown action");
+    if(action!="describe" && action!="graph" && action!="demands" && action!="evaluate" && action!="original")throw std::invalid_argument("Unknown action");
     auto start=Clock::now();PlacementNetwork s(args.at("--input"));s.printLevel=0;
     const size_t originalCount=s.valveISOIndex.size();
     if(action!="original")s.redesign();
     auto candidates=action=="original"?std::vector<Candidate>{}:catalog(s,policy);
     std::ostringstream out;out<<std::setprecision(17);
+    if(action=="demands") {
+      std::set<std::string> graphNodes;
+      for(int p:s.pipeIndex){graphNodes.insert(s.designNode(s.edges[p]->startNodeIndex));graphNodes.insert(s.designNode(s.edges[p]->endNodeIndex));}
+      for(auto e:s.edges)if(e->numberNode==1&&e->status>0)graphNodes.insert(s.designNode(e->startNodeIndex));
+      for(auto e:s.edges)if(e->numberNode==2&&e->typeCode!=0&&e->typeCode!=1){graphNodes.insert(s.designNode(e->startNodeIndex));graphNodes.insert(s.designNode(e->endNodeIndex));}
+      std::map<std::string,long double> demand;for(const auto& name:graphNodes)demand[name]=0.;long double total=0;
+      for(int i=0;i<s.numberNodes;++i){double q=s.nodes[i]->demand;const auto name=s.designNode(i);
+        if(!std::isfinite(q)||q<0)throw std::invalid_argument("Demand export requires finite nonnegative base demands");
+        if(q>0&&!graphNodes.count(name))throw std::invalid_argument("Demand at an unrepresented graph node");
+        if(graphNodes.count(name)){demand[name]+=q;total+=q;}}
+      if(!(total>0)||!std::isfinite(total))throw std::invalid_argument("Positive finite total demand required");
+      if(s.timings.solves!=0)throw std::runtime_error("Unexpected hydraulic solve in demand export");
+      out<<"{\"schema_version\":1,\"kind\":\"graph_base_demands\",\"hydraulic_solves\":0,\"total_demand_m3_s\":"<<static_cast<double>(total)<<",\"nodes\":[";
+      bool first=true;for(const auto& row:demand){if(!first)out<<',';first=false;out<<"{\"id\":"<<jsonQuote(row.first)<<",\"base_demand_m3_s\":"<<static_cast<double>(row.second)<<'}';}
+      out<<"]}";save(output,out.str());return 0;
+    }
     if(action=="graph") {
       // Geometry/source-only contract. Never export demand, elevation, roughness,
       // pressure, head, or flow; graph inference must not depend on calibration.

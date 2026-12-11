@@ -35,7 +35,7 @@ def settings(options, budgets=None, candidate_count=None, cap=None, score_object
             continue
         if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
             raise ValueError(f"NSGA-II {key} must be between zero and one")
-    if score_objective not in ('gamma','graph_length_score') or options.get('objective','gamma')!=score_objective:
+    if score_objective not in ('gamma','graph_length_score','graph_demand_score') or options.get('objective','gamma')!=score_objective:
         raise ValueError('NSGA-II score objective must match its evaluator contract')
     if values["investment_objective"] not in ("n_valves", "valve_cost_eur"):
         raise ValueError("NSGA-II investment_objective must be n_valves or valve_cost_eur")
@@ -121,7 +121,7 @@ class Archive:
     structured population checkpoint. No optimizer/solver pickle is loaded.
 """
     def __init__(self, path, resume=False, score_name='gamma'):
-        if score_name not in ('gamma','graph_length_score'):raise ValueError('Unknown archive score')
+        if score_name not in ('gamma','graph_length_score','graph_demand_score'):raise ValueError('Unknown archive score')
         self.score_name=score_name
         self.db = sqlite3.connect(path)
         self.db.execute("PRAGMA cache_size=-2048")
@@ -145,7 +145,7 @@ class Archive:
         if (previous and previous[0]!=score_name) or (resume and previous is None and score_name!='gamma'):
             self.db.close();raise ValueError('Archive score objective mismatch')
         self.db.execute("INSERT OR REPLACE INTO objective_metadata VALUES('score_objective',?)",(score_name,));self.db.commit()
-        if score_name=='graph_length_score':
+        if score_name in ('graph_length_score','graph_demand_score'):
             exists=self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='graph_cost_front'").fetchone()
             self.db.execute('CREATE TABLE IF NOT EXISTS graph_cost_front(positions TEXT PRIMARY KEY,k INTEGER,score REAL,cost REAL UNIQUE)')
             if not exists:
@@ -172,7 +172,7 @@ class Archive:
             SET gamma=excluded.gamma, positions=excluded.positions, valve_cost_eur=excluded.valve_cost_eur
             WHERE excluded.gamma < best.gamma
                OR (excluded.gamma = best.gamma AND excluded.positions < best.positions)""", (k, gamma, encoded, cost))
-        if self.score_name=='graph_length_score':self._graph_front_add(encoded,k,gamma,cost)
+        if self.score_name in ('graph_length_score','graph_demand_score'):self._graph_front_add(encoded,k,gamma,cost)
 
     def finish_generation(self):
         self.db.commit()
@@ -186,9 +186,9 @@ class Archive:
             yield k, json.loads(row[0])
 
     def front(self, objective="n_valves"):
-        if objective=='valve_cost_eur' and self.score_name=='graph_length_score':
+        if objective=='valve_cost_eur' and self.score_name in ('graph_length_score','graph_demand_score'):
             for k,score,positions,cost in self.db.execute('SELECT k,score,positions,cost FROM graph_cost_front ORDER BY cost'):
-                yield dict(n_valves=k,graph_length_score=score,valve_cost_eur=cost,positions=json.loads(positions))
+                yield dict(n_valves=k,valve_cost_eur=cost,positions=json.loads(positions),**{self.score_name:score})
             return
         if objective == "valve_cost_eur":
             query = "SELECT k,gamma,positions,valve_cost_eur FROM layouts ORDER BY valve_cost_eur,gamma,positions"

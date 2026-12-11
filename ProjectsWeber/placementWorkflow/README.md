@@ -317,6 +317,15 @@ concurrently. The Windows wrapper accepts `-Network 6 -MaxHours 8 -Workers 4` or
 `-MaxHoursPerSeed` override remains available, but network-wide `-MaxHours` is the
 recommended parameter. Both commands detach and retain laptop figure collection.
 
+The graph-only optimizer also accepts an optional private base-demand sidecar:
+`graph_nsga2.py --demands /private/network_demands.json`. This minimizes
+length-weighted disconnected demand and equipment cost, with no hydraulic
+solves during search. Export it with `graph_demands.py`; see `GRAPH_METRICS.md`
+for the objective, schema and full commands. Omitting the sidecar preserves
+the length-only objective. Demand data and layouts remain private. Compare
+graph methods using the same search settings and assess fixed selections
+hydraulically afterwards; do not compare hypervolume across different scores.
+
 `storage_limit` is a distinct exit reason when fewer than 1 GiB or 2048 available
 inodes remain at a generation boundary. This reserve is separate from the soft
 optimizer time limit and does not indicate convergence.

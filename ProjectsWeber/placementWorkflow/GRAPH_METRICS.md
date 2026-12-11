@@ -242,6 +242,63 @@ complete optimizer runs too; once graph scoring is fast, parallel objective
 speedup need not translate to end-to-end search speedup. Runtime extrapolations
 do not establish convergence.
 
+## Demand-weighted graph NSGA-II
+
+The optional `--demands` input changes the first objective to
+`graph_demand_score`:
+
+\[
+G_D(S)=\sum_s \frac{L_s}{L_{\mathrm{tot}}}
+                   \frac{Q_{\mathrm{lost},s}}{Q_{\mathrm{tot}}}.
+\]
+
+The segment failure weights remain pipe-length fractions. Consequences are
+the fraction of stationary base nodal demand disconnected from all sources
+after isolating a failed segment. This includes demand on the failed segment
+and demand disconnected elsewhere. All nonnegative demands, including explicit
+zeros, are retained; no small-demand threshold or fitted mixing coefficient is
+used. Source-node demands are included. Negative demands (injections), missing
+nodes, nonfinite values and zero total demand are rejected rather than silently
+reinterpreted. Costs still use diameters and the existing valve cost function.
+
+The predictor requires connectivity, lengths, source locations and demands,
+plus diameters for equipment costs. It uses no calibrated head, flow, pressure,
+roughness or elevation data. Base demands are not pressure-delivered demands.
+The score represents demand connectivity, not full hydraulic vulnerability.
+Freeze graph-selected placements before performing an independent hydraulic
+assessment; hydraulic labels must never feed back into this graph-only search.
+
+Export base demands separately on the private server; the geometry export
+remains demand-free. The exporter performs no hydraulic solves and binds the
+sidecar to the exact geometry hash. The demand JSON contains schema version 1,
+`kind: graph_base_demands`, `hydraulic_solves: 0`, `graph_sha256`,
+`total_demand_m3_s`, and `nodes` with `id` and `base_demand_m3_s`. Every raw graph
+node must occur exactly once. Contraction sums their demands consistently.
+
+```bash
+python graph_demands.py --input /private/network.inp \
+  --graph /private/network_graph.json --evaluator /external/build/valveEvaluator \
+  --output /private/network_demands.json
+python graph_nsga2.py --graph /private/network_graph.json \
+  --demands /private/network_demands.json --library /external/build/libtopologyScore.so \
+  --output /private/demand_search --max-valves 314 --population 512 \
+  --generations 1000 --max-seconds 1200 --workers 4 --seeds 11
+```
+
+Without `--demands`, the previous length-only objective is unchanged. Demand
+hashes, objective names and source/library contracts isolate caches, archives
+and checkpoint resumes between modes. The native C ABI adds
+`topology_graph_open_with_demands` while retaining the original entry point.
+Immutable graph handles and per-layout scratch storage support threaded batch
+scoring without retaining a history of populations. Demand vectors, placements
+and real-network geometry must remain on the private server.
+
+Synthetic demand tests check hand-calculated scores, random multigraphs,
+multiple sources, zero-demand junctions, demand scaling, parallel determinism,
+input validation, calibration independence and exact checkpoint continuation.
+Run with `TOPOLOGY_SCORE_LIBRARY` and `PLACEMENT_EVALUATOR` pointing to freshly
+built binaries: `python -m unittest test_graph_demands`.
+
 ## Scientific starting points
 
 The definitions above follow the Literature discussion. Related sources:

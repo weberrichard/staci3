@@ -15,6 +15,19 @@ void* topology_graph_open(const char* path,char* error,size_t size){
     try {if(!path)throw std::runtime_error("Missing geometry path");auto graph=std::make_unique<Graph>(readGraph(path));score(*graph);return graph.release();}
     catch(const std::exception& e){errorText(error,size,e.what());return nullptr;}
 }
+void* topology_graph_open_with_demands(const char* path,const char* demandPath,char* error,size_t size){
+    try {
+        if(!path||!demandPath)throw std::runtime_error("Missing geometry/demand path");
+        auto graph=std::make_unique<Graph>(readGraph(path));std::ifstream in(demandPath);size_t n;
+        if(!(in>>n)||n!=graph->mass.size())throw std::runtime_error("Demand vertex count mismatch");
+        graph->demand.resize(n);long double total=0;
+        for(double& q:graph->demand){if(!(in>>q)||!std::isfinite(q)||q<0)throw std::runtime_error("Finite nonnegative demands required");total+=q;}
+        if(!(total>0)||!std::isfinite(total))throw std::runtime_error("Positive finite total demand required");
+        std::string extra;if(in>>extra)throw std::runtime_error("Unexpected demand fields");
+        for(double& q:graph->demand)q=static_cast<double>(q/total);
+        score(*graph);return graph.release();
+    }catch(const std::exception& e){errorText(error,size,e.what());return nullptr;}
+}
 void topology_graph_close(void* handle){delete static_cast<Graph*>(handle);}
 int topology_graph_score_batch(void* handle,const int* positions,const int64_t* offsets,int count,int workers,double* result,char* error,size_t size){
     try {
